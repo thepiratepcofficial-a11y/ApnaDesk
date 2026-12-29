@@ -13,7 +13,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: rustdesk-unsigned-windows-x86_64
-          run-id: 52500839750
+          run-id: 52568842890
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifact
       - name: Prepare payload
