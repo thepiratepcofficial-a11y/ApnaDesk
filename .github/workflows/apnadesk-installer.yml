@@ -1,0 +1,41 @@
+name: ApnaDesk Installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rustdesk-unsigned-windows-x86_64
+          run-id: 52500839750
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifact
+      - name: Prepare payload
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse artifact | Select-Object FullName,Length
+          New-Item -ItemType Directory -Force payload | Out-Null
+          $exe = Get-ChildItem -Recurse artifact -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw "No exe in artifact" }
+          Copy-Item $exe.FullName payload\ApnaDesk.exe
+          Copy-Item apnadesk-assets\apnadesk.ico installer\apnadesk.ico -ErrorAction SilentlyContinue
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force installer\payload | Out-Null
+          Copy-Item payload\* installer\payload\ -Recurse
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\ApnaDesk.iss
+          Get-ChildItem installer\Output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApnaDesk-Setup
+          path: installer/Output/ApnaDesk-Setup.exe
