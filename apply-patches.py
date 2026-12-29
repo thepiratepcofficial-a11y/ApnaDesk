@@ -53,7 +53,7 @@ PATCHES = [
      "Windows runner fallback window title"),
     ("libs/hbb_common/src/config.rs",
      "    pub fn get_rendezvous_server() -> String {",
-     "    pub fn get_rendezvous_server() -> String {\n        // ApnaDesk: always use own server, ignore old config.\n        return format!(\"{SERVER}:{RENDEZVOUS_PORT}\");",
+     "    pub fn get_rendezvous_server() -> String {\n        // ApnaDesk: always use own server, ignore old config.\n        return format!(\"32.237.31.95:{RENDEZVOUS_PORT}\");",
      "Force ApnaDesk server always"),
     ("flutter/lib/desktop/pages/desktop_home_page.dart",
      "      if (!isOutgoingOnly) buildPasswordBoard(context),",
