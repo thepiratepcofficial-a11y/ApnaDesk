@@ -51,6 +51,18 @@ PATCHES = [
      'std::wstring app_name = L"RustDesk";',
      'std::wstring app_name = L"ApnaDesk";',
      "Windows runner fallback window title"),
+    ("libs/hbb_common/src/config.rs",
+     "    pub fn get_rendezvous_server() -> String {",
+     "    pub fn get_rendezvous_server() -> String {\n        // ApnaDesk: always use own server, ignore old config.\n        return format!(\"{SERVER}:{RENDEZVOUS_PORT}\");",
+     "Force ApnaDesk server always"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "      if (!isOutgoingOnly) buildPasswordBoard(context),",
+     "      // ApnaDesk: no password shown, ID + Accept only.",
+     "Hide one-time password board"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "      } else if (bind.mainIsInstalledLowerVersion()) {",
+     "      } else if (false && bind.mainIsInstalledLowerVersion()) {",
+     "Hide lower-version upgrade card"),
 ]
 
 ICON_TARGETS = [
@@ -71,7 +83,7 @@ def main():
             p.write_text(text.replace(old, new, 1))
             print(f"PATCHED {rel}: {label}")
         else:
-            print(f"WARNING not found in {rel}: {label}")
+            sys.exit(f"PATCH FAILED not found in {rel}: {label}")
     src = ASSETS / "apnadesk.ico"
     for rel in ICON_TARGETS:
         dst = ROOT / rel
