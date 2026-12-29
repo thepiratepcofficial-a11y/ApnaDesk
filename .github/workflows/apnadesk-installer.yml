@@ -21,9 +21,11 @@ jobs:
         run: |
           Get-ChildItem -Recurse artifact | Select-Object FullName,Length
           New-Item -ItemType Directory -Force payload | Out-Null
-          $exe = Get-ChildItem -Recurse artifact -Filter *.exe | Select-Object -First 1
+          Copy-Item artifact\* payload\ -Recurse -Force
+          $exe = Get-ChildItem payload -Filter *.exe | Sort-Object Length -Descending | Select-Object -First 1
           if (-not $exe) { throw "No exe in artifact" }
-          Copy-Item $exe.FullName payload\ApnaDesk.exe
+          if ($exe.Name -ne 'ApnaDesk.exe') { Rename-Item $exe.FullName 'ApnaDesk.exe' }
+          Get-ChildItem payload | Select-Object Name,Length
           Copy-Item apnadesk-assets\apnadesk.ico installer\apnadesk.ico -ErrorAction SilentlyContinue
       - name: Install Inno Setup
         shell: pwsh
