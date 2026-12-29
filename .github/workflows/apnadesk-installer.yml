@@ -2,7 +2,7 @@ name: ApnaDesk Installer
 on:
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
   actions: read
 jobs:
   installer:
@@ -41,3 +41,13 @@ jobs:
         with:
           name: ApnaDesk-Setup
           path: installer/Output/ApnaDesk-Setup.exe
+
+      - name: Publish v0.1.0 release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: ApnaDesk v0.1.0
+          files: installer/Output/ApnaDesk-Setup.exe
+          fail_on_unmatched_files: true
+          body: |
+            ApnaDesk v0.1.0 — first release. Download ApnaDesk-Setup.exe (Windows 10/11 64-bit). Free attended remote support: client opens ApnaDesk, shares ID, clicks Accept — no account, no password, no session limits, own server pre-configured. Unsigned first build: if Windows SmartScreen shows 'unknown publisher', click More info → Run anyway. Open source AGPL-3.0, built on RustDesk core. Known limits: password UI removal, top-center Accept popup, per-monitor permission and Live Class are still in development.
