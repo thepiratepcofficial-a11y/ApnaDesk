@@ -1,0 +1,28 @@
+services:
+  apnadesk-class:
+    image: node:24-slim
+    restart: unless-stopped
+    network_mode: host          # reaches LiveKit on 127.0.0.1:7880
+    user: "1000:1000"           # not root: it cannot read hbbs' private key
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    working_dir: /app
+    command: ["node", "--no-warnings", "server.mjs"]
+    environment:
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set in .env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set in .env}
+      LIVEKIT_URL: http://127.0.0.1:7880
+      HBBS_DB: /hbbs/db_v2.sqlite3
+      TLS_CERT: /app/certs/server.crt
+      TLS_KEY: /app/certs/server.key
+      PORT: "7443"
+      MAX_STUDENTS: "15"
+      MAX_CLASS_HOURS: "3"
+    volumes:
+      - ./server.mjs:/app/server.mjs:ro
+      - ./public:/app/public:ro
+      - ./certs:/app/certs:ro
+      - ${HBBS_DIR:?set in .env}:/hbbs:ro
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "3" } }

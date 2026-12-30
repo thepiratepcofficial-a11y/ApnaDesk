@@ -1,0 +1,351 @@
+// ApnaDesk Live Class server. No dependencies. Needs Node 24 (or 22.13+).
+//
+// - Serves the class page and its API over TLS on one port.
+// - Proves who the caller is: the app signs a one-time number with its ApnaDesk
+//   device key, and we check that key against the hbbs database for that ID.
+//   So only the PC that owns an ID can host a class on it. No accounts, no password.
+// - Passes LiveKit signalling (/rtc) through, only for people allowed right now.
+import { createHmac, createPublicKey, randomBytes, verify, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const env = process.env;
+const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
+const LK_KEY = need('LIVEKIT_API_KEY');
+const LK_SECRET = need('LIVEKIT_API_SECRET');
+const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
+const HBBS_DB = need('HBBS_DB');
+const PORT = Number(env.PORT || 7443);
+const MAX_STUDENTS = Number(env.MAX_STUDENTS || 15);
+const MAX_CLASSES = Number(env.MAX_CLASSES || 3);
+const MAX_WAITING = 40;
+const MAX_CLASS_MS = Number(env.MAX_CLASS_HOURS || 3) * 3600e3;
+const HOST_GONE_MS = Number(env.HOST_GONE_MS || 180e3);
+const STUDENT_GONE_MS = Number(env.STUDENT_GONE_MS || 45e3);
+const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
+
+const nonces = new Map();   // nonce -> expiry
+const sessions = new Map(); // token -> { id, seen, classId, pid }
+const classes = new Map();  // host id -> class
+const now = () => Date.now();
+const rnd = (n = 24) => randomBytes(n).toString('base64url');
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+class Fail extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+const cleanId = (v) => String(v || '').replace(/[\s-]/g, '');
+const cleanName = (v) => String(v || '').replace(/[\p{C}<>]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+
+// ---- identity -------------------------------------------------------------
+const PREFIX = Buffer.from('ApnaDesk-LiveClass-v1\0');
+const SPKI = Buffer.from('302a300506032b6570032100', 'hex'); // Ed25519 public key header
+
+function registeredKey(id) {
+  const db = new DatabaseSync(HBBS_DB, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 2000');
+    const row = db.prepare('select pk from peer where id = ?').get(id);
+    return row ? Buffer.from(row.pk) : null;
+  } finally { db.close(); }
+}
+
+function login({ id, pk, sig, nonce }) {
+  const exp = nonces.get(nonce);
+  nonces.delete(nonce); // one use only, whatever happens next
+  if (!exp || exp < now()) throw new Fail(401, 'This window has expired. Open Live Class again from ApnaDesk.');
+  id = cleanId(id);
+  const key = Buffer.from(String(pk || ''), 'base64');
+  const signature = Buffer.from(String(sig || ''), 'base64');
+  if (!id || key.length !== 32 || signature.length !== 64) throw new Fail(401, 'Could not verify this PC.');
+  let known;
+  try { known = registeredKey(id); } catch (e) { log('hbbs database error:', e.message); throw new Fail(503, 'The class server cannot check IDs right now.'); }
+  if (!known || known.length !== 32 || !timingSafeEqual(known, key)) {
+    throw new Fail(401, 'This ApnaDesk ID is not registered yet. Check that ApnaDesk shows "Ready", then try again.');
+  }
+  const pub = createPublicKey({ key: Buffer.concat([SPKI, key]), format: 'der', type: 'spki' });
+  if (!verify(null, Buffer.concat([PREFIX, Buffer.from(nonce)]), pub, signature)) throw new Fail(401, 'Could not verify this PC.');
+  const token = rnd();
+  sessions.set(token, { id, seen: now() });
+  return { session: token, id };
+}
+
+// ---- LiveKit --------------------------------------------------------------
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+function jwt(claims, ttl) {
+  const t = Math.floor(now() / 1000);
+  const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: LK_KEY, nbf: t - 10, exp: t + ttl, ...claims })}`;
+  return `${body}.${createHmac('sha256', LK_SECRET).update(body).digest('base64url')}`;
+}
+async function livekit(method, data, grant) {
+  const r = await fetch(new URL(`/twirp/livekit.RoomService/${method}`, LK_URL), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${jwt({ video: grant }, 60)}` },
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Fail(502, `LiveKit ${method} failed (${r.status})`);
+  return r.json();
+}
+const admin = (c) => ({ roomAdmin: true, room: c.room });
+const joinToken = (c, pid, name, isHost) => jwt({
+  sub: pid, name,
+  video: isHost
+    ? { roomJoin: true, room: c.room, canPublish: true, canSubscribe: true, canPublishData: false }
+    : { roomJoin: true, room: c.room, canPublish: true, canSubscribe: true, canPublishData: false,
+        canPublishSources: ['microphone', 'camera'] },
+}, 120);
+
+// ---- classes --------------------------------------------------------------
+function endClass(c, reason) {
+  if (c.ended) return;
+  c.ended = reason;
+  classes.delete(c.host);
+  for (const s of c.sockets.values()) for (const k of s) k.destroy();
+  livekit('DeleteRoom', { room: c.room }, { roomCreate: true }).catch((e) => log(e.message));
+  log(`class ${c.room} ended: ${reason}`);
+}
+function hostClass(s) {
+  const c = s.cls;
+  if (!c || c.ended || c.host !== s.id || c.hostSession !== s) throw new Fail(409, 'You are not hosting a class.');
+  return c;
+}
+const memberOf = (c, pid) => { const m = c.members.get(pid); if (!m) throw new Fail(404, 'That student has left.'); return m; };
+function dropSockets(c, pid) { for (const k of c.sockets.get(pid) || []) k.destroy(); c.sockets.delete(pid); }
+async function removeMember(c, m, status) {
+  m.status = status;
+  dropSockets(c, m.pid);
+  c.members.delete(m.pid);
+  await livekit('RemoveParticipant', { room: c.room, identity: m.pid }, admin(c)).catch(() => {});
+}
+async function muteTracks(c, pid, kind) {
+  const p = await livekit('GetParticipant', { room: c.room, identity: pid }, admin(c));
+  const src = kind === 'camera' ? ['CAMERA', 1] : ['MICROPHONE', 2];
+  for (const t of p.tracks || []) {
+    if (src.includes(t.source) && !t.muted) {
+      await livekit('MutePublishedTrack', { room: c.room, identity: pid, track_sid: t.sid, muted: true }, admin(c));
+    }
+  }
+}
+
+const api = {
+  async 'host/start'(s, b) {
+    const old = classes.get(s.id);
+    if (old) endClass(old, 'The host started a new class.');
+    if (classes.size >= MAX_CLASSES) throw new Fail(503, 'Too many classes are running. Try again later.');
+    const c = {
+      room: `class-${rnd(9)}`, host: s.id, hostSession: s, hostPid: `h-${rnd(6)}`,
+      hostName: cleanName(b.name) || 'Host', title: cleanName(b.title) || 'Live class',
+      started: now(), waiting: new Map(), members: new Map(), banned: new Set(), sockets: new Map(), ended: '',
+    };
+    await livekit('CreateRoom', { name: c.room, empty_timeout: 300, max_participants: MAX_STUDENTS + 1 }, { roomCreate: true });
+    classes.set(s.id, c);
+    s.cls = c;
+    log(`class ${c.room} started`);
+    return { token: joinToken(c, c.hostPid, c.hostName, true), title: c.title, max: MAX_STUDENTS };
+  },
+  async 'host/allow'(s, b) {
+    const c = hostClass(s);
+    const m = c.waiting.get(b.pid);
+    if (!m) throw new Fail(404, 'That student is no longer waiting.');
+    if (c.members.size >= MAX_STUDENTS) throw new Fail(409, `The class is full (${MAX_STUDENTS} students).`);
+    c.waiting.delete(m.pid);
+    m.status = 'allowed';
+    c.members.set(m.pid, m);
+    return {};
+  },
+  async 'host/reject'(s, b) {
+    const c = hostClass(s);
+    const m = c.waiting.get(b.pid);
+    if (m) { m.status = 'rejected'; c.waiting.delete(m.pid); }
+    return {};
+  },
+  async 'host/mute'(s, b) {
+    const c = hostClass(s);
+    await muteTracks(c, memberOf(c, b.pid).pid, b.kind);
+    return {};
+  },
+  async 'host/mute-all'(s) {
+    const c = hostClass(s);
+    await Promise.allSettled([...c.members.keys()].map((pid) => muteTracks(c, pid, 'microphone')));
+    return {};
+  },
+  async 'host/remove'(s, b) {
+    const c = hostClass(s);
+    const m = memberOf(c, b.pid);
+    c.banned.add(m.id);
+    await removeMember(c, m, 'removed');
+    return {};
+  },
+  async 'host/end'(s) { endClass(hostClass(s), 'The host ended the class.'); return {}; },
+
+  async 'student/join'(s, b) {
+    const c = classes.get(cleanId(b.host));
+    if (!c) throw new Fail(404, 'No class is running on this ID. Check the ID, or wait for the host to start.');
+    if (c.host === s.id) throw new Fail(409, 'This is your own ID. Use "Start a class" to host.');
+    if (c.banned.has(s.id)) throw new Fail(403, 'The host removed you from this class.');
+    const name = cleanName(b.name);
+    if (!name) throw new Fail(400, 'Enter your name.');
+    if (c.waiting.size >= MAX_WAITING) throw new Fail(503, 'Too many people are waiting. Try again soon.');
+    for (const m of [...c.waiting.values()]) if (m.id === s.id) c.waiting.delete(m.pid);
+    for (const m of [...c.members.values()]) if (m.id === s.id) await removeMember(c, m, 'replaced');
+    const m = { pid: `s-${rnd(6)}`, id: s.id, name, status: 'waiting', since: now() };
+    c.waiting.set(m.pid, m);
+    s.cls = c; s.me = m;
+    return { title: c.title, hostName: c.hostName };
+  },
+  async 'student/leave'(s) {
+    const { cls: c, me: m } = s;
+    if (c && m) { c.waiting.delete(m.pid); if (c.members.has(m.pid)) await removeMember(c, m, 'left'); }
+    s.cls = s.me = undefined;
+    return {};
+  },
+  // Polled every 2 seconds by both sides.
+  async state(s) {
+    const c = s.cls;
+    if (!c) return { status: 'none' };
+    if (c.ended) return { status: 'ended', reason: c.ended };
+    if (c.hostSession === s) {
+      const show = (m) => ({ pid: m.pid, id: m.id, name: m.name, since: m.since });
+      return { status: 'hosting', waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
+    }
+    const m = s.me;
+    return { status: m.status, hostPid: c.hostPid, hostName: c.hostName, title: c.title };
+  },
+  async token(s) {
+    const { cls: c, me: m } = s;
+    if (!c || c.ended) throw new Fail(410, 'The class has ended.');
+    if (c.hostSession === s) return { token: joinToken(c, c.hostPid, c.hostName, true) };
+    if (m?.status !== 'allowed') throw new Fail(403, 'The host has not allowed you yet.');
+    return { token: joinToken(c, m.pid, m.name, false), hostPid: c.hostPid };
+  },
+};
+
+setInterval(() => {
+  const t = now();
+  for (const [n, e] of nonces) if (e < t) nonces.delete(n);
+  for (const [k, s] of sessions) {
+    const idle = t - s.seen;
+    const c = s.cls;
+    if (c && !c.ended) {
+      if (c.hostSession === s) { if (idle > HOST_GONE_MS) endClass(c, 'The host left the class.'); }
+      else if (idle > STUDENT_GONE_MS) api['student/leave'](s).catch(() => {});
+    }
+    if (idle > 600e3) sessions.delete(k);
+  }
+  for (const c of classes.values()) if (t - c.started > MAX_CLASS_MS) endClass(c, 'The class reached its time limit.');
+}, 5000).unref();
+
+// ---- HTTP -----------------------------------------------------------------
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+const FILES = new Map([['/', 'index.html'], ['/app.js', 'app.js'], ['/style.css', 'style.css'], ['/livekit-client.umd.js', 'livekit-client.umd.js']]
+  .map(([u, f]) => [u, { body: readFileSync(path.join(PUBLIC, f)), type: TYPES[path.extname(f)] }]));
+const SECURE = {
+  'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store', 'x-frame-options': 'DENY',
+  'content-security-policy': "default-src 'self'; connect-src 'self' ws://127.0.0.1:*; media-src 'self' blob: mediastream:; img-src 'self' data:; worker-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+};
+
+// Only the app's local bridge may talk to us. This stops a website in the
+// user's normal browser from driving the class through the open local port.
+const localHost = (req) => /^127\.0\.0\.1:\d{1,5}$/.test(req.headers.host || '');
+const sameOrigin = (req) => !req.headers.origin || req.headers.origin === `http://${req.headers.host}`;
+
+const hits = new Map(); // ip -> [count, windowStart]
+function limited(ip) {
+  const t = now();
+  let h = hits.get(ip);
+  if (!h || t - h[1] > 60e3) hits.set(ip, (h = [0, t]));
+  if (hits.size > 5000) hits.clear();
+  // A whole school can share one address, so this only stops floods.
+  return ++h[0] > 3000;
+}
+async function body(req) {
+  let n = 0; const parts = [];
+  for await (const p of req) { n += p.length; if (n > 8192) throw new Fail(413, 'Too large'); parts.push(p); }
+  try { const o = JSON.parse(Buffer.concat(parts).toString() || '{}'); return o && typeof o === 'object' ? o : {}; }
+  catch { throw new Fail(400, 'Bad request'); }
+}
+async function handle(req, res) {
+  const send = (code, obj) => res.writeHead(code, { ...SECURE, 'content-type': TYPES['.js'].replace('text/javascript', 'application/json') }).end(JSON.stringify(obj));
+  try {
+    if (!localHost(req) || !sameOrigin(req)) throw new Fail(403, 'Open Live Class from the ApnaDesk app.');
+    if (limited(req.socket.remoteAddress)) throw new Fail(429, 'Too many requests. Wait a minute.');
+    const url = new URL(req.url, 'http://x');
+    if (req.method === 'GET') {
+      if (url.pathname === '/api/challenge') {
+        if (nonces.size > 5000) throw new Fail(503, 'Busy. Try again.');
+        const nonce = randomBytes(32).toString('hex');
+        nonces.set(nonce, now() + 120e3);
+        return send(200, { nonce });
+      }
+      const f = FILES.get(url.pathname);
+      if (!f) throw new Fail(404, 'Not found');
+      return res.writeHead(200, { ...SECURE, 'content-type': f.type }).end(f.body);
+    }
+    if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) throw new Fail(404, 'Not found');
+    const name = url.pathname.slice(5);
+    const data = await body(req);
+    if (name === 'login') return send(200, login(data));
+    const s = sessions.get(req.headers['x-class-session']);
+    if (!s) throw new Fail(401, 'This window has expired. Open Live Class again from ApnaDesk.');
+    if (!Object.hasOwn(api, name)) throw new Fail(404, 'Not found');
+    s.seen = now();
+    return send(200, await api[name](s, data));
+  } catch (e) {
+    if (!(e instanceof Fail)) log('error', e);
+    if (!res.headersSent) send(e.code >= 400 ? e.code : 500, { error: e instanceof Fail ? e.message : 'Server error' });
+  }
+}
+
+// LiveKit signalling. The token is checked by LiveKit; here we also require
+// that its owner is in the class right now, so a removed student cannot return.
+function findMember(req) {
+  try {
+    const q = new URL(req.url, 'http://x').searchParams;
+    const tok = q.get('access_token') || (req.headers.authorization || '').replace(/^Bearer /, '');
+    const p = JSON.parse(Buffer.from(tok.split('.')[1], 'base64url').toString());
+    for (const c of classes.values()) {
+      if (c.room === p.video?.room && (p.sub === c.hostPid || c.members.has(p.sub))) return { c, pid: p.sub };
+    }
+  } catch { /* not a valid token */ }
+  return null;
+}
+function upgrade(req, sock, head) {
+  sock.on('error', () => {});
+  const m = localHost(req) && sameOrigin(req) && /^\/rtc(\/|\?|$)/.test(req.url) && findMember(req);
+  if (!m) return sock.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n');
+  const up = net.connect(Number(LK_URL.port || 80), LK_URL.hostname, () => {
+    const h = [`${req.method} ${req.url} HTTP/1.1`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (!/^(host|origin|x-forwarded-)/i.test(req.rawHeaders[i])) h.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+    }
+    h.push(`host: ${LK_URL.host}`);
+    up.write(h.join('\r\n') + '\r\n\r\n');
+    up.write(head);
+    up.pipe(sock).pipe(up);
+  });
+  const set = m.c.sockets.get(m.pid) || new Set();
+  m.c.sockets.set(m.pid, set.add(sock));
+  const done = () => { set.delete(sock); sock.destroy(); up.destroy(); };
+  up.on('error', done).on('close', done);
+  sock.on('close', done);
+}
+// The browser asks this when a connection fails, to explain why.
+function validate(req, res) {
+  if (!localHost(req) || !sameOrigin(req) || !findMember(req)) return res.writeHead(403, SECURE).end('not allowed');
+  const r = http.request(LK_URL, { path: req.url, headers: { authorization: req.headers.authorization || '' } }, (u) => { res.writeHead(u.statusCode, SECURE); u.pipe(res); });
+  r.on('error', () => res.writeHead(502, SECURE).end('unavailable'));
+  r.end();
+}
+
+const onRequest = (req, res) => (req.method === 'GET' && /^\/rtc\/.*validate/.test(req.url) ? validate(req, res) : handle(req, res));
+const server = env.TLS_CERT
+  ? https.createServer({ cert: readFileSync(env.TLS_CERT), key: readFileSync(need('TLS_KEY')), minVersion: 'TLSv1.2' }, onRequest)
+  : http.createServer(onRequest);
+server.on('upgrade', upgrade).on('tlsClientError', () => {});
+server.keepAliveTimeout = 65e3;
+if (!env.TLS_CERT && env.ALLOW_PLAIN !== '1') { console.error('Set TLS_CERT and TLS_KEY'); process.exit(1); }
+server.listen(PORT, env.BIND || '0.0.0.0', () => log(`ApnaDesk Live Class on port ${PORT}`));
