@@ -1,5 +1,5 @@
 #define MyAppName "ApnaDesk"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppExeName "ApnaDesk.exe"
 [Setup]
 AppId={{APNADSK-0001-4000-8000-000000000001}
