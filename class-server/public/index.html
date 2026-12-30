@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApnaDesk Live Class</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<p id="toast" role="status" hidden></p>
+
+<main id="lobby" class="lobby">
+  <h1>Live Class</h1>
+  <p id="myid" class="quiet">Connecting…</p>
+  <div class="lobby-grid">
+    <section class="devices" aria-labelledby="dev-h">
+      <h2 id="dev-h">Your devices</h2>
+      <video id="preview" autoplay playsinline muted hidden></video>
+      <label class="check"><input type="checkbox" id="use-cam"> Use my camera</label>
+      <label>Microphone <select data-kind="audioinput"></select></label>
+      <div class="meter" aria-hidden="true"><i id="level"></i></div>
+      <label>Speaker <select data-kind="audiooutput"></select></label>
+      <button type="button" id="test-speaker" class="plain">Test speaker</button>
+      <label id="cam-row" hidden>Camera <select data-kind="videoinput"></select></label>
+      <p id="dev-msg" class="problem" role="alert" hidden></p>
+    </section>
+    <div>
+      <form id="host-form" hidden>
+        <h2>Start a class</h2>
+        <label>Your name <input name="name" maxlength="40" required autocomplete="off"></label>
+        <label>Class title <input name="title" maxlength="40" placeholder="Live class" autocomplete="off"></label>
+        <button>Start class</button>
+      </form>
+      <form id="join-form" hidden>
+        <h2>Join a class</h2>
+        <label>Host's ApnaDesk ID <input name="host" inputmode="numeric" maxlength="24" required autocomplete="off"></label>
+        <label>Your name <input name="name" maxlength="40" required autocomplete="off"></label>
+        <button>Ask to join</button>
+      </form>
+      <section id="waiting" hidden>
+        <h2>Waiting for the host</h2>
+        <p id="wait-text"></p>
+        <button type="button" id="cancel-wait" class="plain">Cancel</button>
+      </section>
+      <section id="over" hidden>
+        <h2 id="over-text"></h2>
+        <button type="button" id="again">Back</button>
+      </section>
+    </div>
+  </div>
+</main>
+
+<main id="room" class="room" hidden>
+  <section class="stage">
+    <video id="screen" autoplay playsinline hidden></video>
+    <p id="stage-text"></p>
+  </section>
+  <aside aria-label="People">
+    <section id="requests" hidden>
+      <h2>Wants to join <span id="req-count"></span></h2>
+      <ul id="req-list"></ul>
+    </section>
+    <div class="side-head"><h2 id="people-h">Students</h2><button type="button" id="mute-all" class="plain" hidden>Mute all</button></div>
+    <ul id="people"></ul>
+  </aside>
+  <footer>
+    <div class="info"><strong id="title"></strong> <span id="room-info"></span></div>
+    <div class="controls">
+      <button type="button" id="mic" aria-pressed="true">Mute mic</button>
+      <button type="button" id="cam" aria-pressed="false">Camera on</button>
+      <button type="button" id="share" hidden>Share screen</button>
+      <button type="button" id="full">Full screen</button>
+      <button type="button" id="dev" class="plain">Devices</button>
+      <button type="button" id="leave" class="end">Leave</button>
+    </div>
+  </footer>
+  <dialog id="dev-dialog"><form method="dialog"><h2>Devices</h2>
+    <label>Microphone <select data-kind="audioinput"></select></label>
+    <label>Speaker <select data-kind="audiooutput"></select></label>
+    <label>Camera <select data-kind="videoinput"></select></label>
+    <button>Done</button></form></dialog>
+</main>
+<div id="audio" hidden></div>
+<script src="/livekit-client.umd.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
