@@ -20,6 +20,7 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 ; The app looks for itself in Program Files\ApnaDesk, so do not offer a choice.
 DefaultDirName={autopf}\ApnaDesk
 DisableDirPage=yes
+UsePreviousAppDir=no
 DefaultGroupName=ApnaDesk
 DisableProgramGroupPage=yes
 OutputDir=Output
@@ -45,6 +46,11 @@ Type: files; Name: "{commonstartup}\ApnaDesk.lnk"
 
 [Files]
 Source: "payload\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+
+[Registry]
+; This is where the app looks to see that it is installed. Without it the app
+; may act as a portable copy and ask for "Accept and Elevate".
+Root: HKLM; Subkey: "Software\ApnaDesk\InstallState\ApnaDesk"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletekey
 
 [Icons]
 Name: "{group}\ApnaDesk"; Filename: "{app}\{#MyAppExeName}"
