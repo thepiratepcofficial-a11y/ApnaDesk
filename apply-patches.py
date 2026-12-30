@@ -63,6 +63,27 @@ PATCHES = [
      "      } else if (bind.mainIsInstalledLowerVersion()) {",
      "      } else if (false && bind.mainIsInstalledLowerVersion()) {",
      "Hide lower-version upgrade card"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     "            offstage: !(!_svcStopped.value &&",
+     "            offstage: true || !(!_svcStopped.value &&",
+     "Hide setup-your-own-server tip (ApnaDesk server baked in)"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "      if (!isOutgoingOnly) buildIDBoard(context),",
+     """      if (!isOutgoingOnly) buildIDBoard(context),
+      Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Column(children: [
+          Text('ApnaDesk v0.1.1',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+          SizedBox(height: 8),
+          ElevatedButton.icon(
+            onPressed: () => DesktopTabPage.onAddSetting(),
+            icon: Icon(Icons.settings, size: 18),
+            label: Text('Settings'),
+          ),
+        ]),
+      ),""",
+     "Show version and Settings button in sidebar"),
 ]
 
 ICON_TARGETS = [
