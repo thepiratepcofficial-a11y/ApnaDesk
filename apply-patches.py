@@ -114,75 +114,178 @@ PATCHES = [
     if true || Config::no_register_device() {''',
      1, "No API server"),
     # ---- voice call ----------------------------------------------------------
+    # The logic lives in apnadesk-assets/src/apnadesk_voice.rs.
+    ("src/lib.rs", "mod kcp_stream;",
+     '#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]\n'
+     "mod apnadesk_voice;\n"
+     "#[cfg(windows)]\nmod live_class;\n"
+     "mod kcp_stream;",
+     1, "Register the voice and Live Class modules"),
     ("src/server/audio_service.rs",
-     "#[inline]\nfn get_audio_input() -> String {",
-     '''pub const OPTION_VOICE_MIC: &str = "apnadesk-voice-mic";
-
-/// The microphone the user picked earlier if it is still plugged in, else the
-/// Windows default. `None` means this PC has no usable microphone.
-pub fn preferred_voice_input() -> Option<String> {
+     """pub fn set_voice_call_input_device(device: Option<String>, set_if_present: bool) {
+""",
+     """pub fn set_voice_call_input_device(device: Option<String>, set_if_present: bool) {
     #[cfg(windows)]
-    {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let saved = hbb_common::config::LocalConfig::get_option(OPTION_VOICE_MIC);
-        if !saved.is_empty() {
-            if let Ok(mut devices) = cpal::default_host().input_devices() {
-                if devices.any(|d| d.name().map_or(false, |n| n == saved)) {
-                    return Some(saved);
-                }
-            }
-            log::warn!("Saved microphone is not connected, using the default");
-        }
+    if device.is_none() && set_if_present {
+        crate::apnadesk_voice::end();
     }
-    crate::get_default_sound_input()
-}
-
-#[inline]
-fn get_audio_input() -> String {''',
-     1, "Voice: remember the chosen microphone"),
-    ("src/ipc.rs",
-     '''                    crate::audio_service::set_voice_call_input_device(Some(value), true);
-                } else if name == "unlock-pin" {''',
-     '''                    hbb_common::config::LocalConfig::set_option(
-                        crate::audio_service::OPTION_VOICE_MIC.to_owned(),
-                        value.clone(),
+""",
+     1, "Voice: clean up when a call ends"),
+    ("src/server/audio_service.rs",
+     "                    state.stream = Some(play(&sp)?);",
+     """                    let opened = play(&sp);
+                    #[cfg(windows)]
+                    crate::apnadesk_voice::capture_result(
+                        opened.as_ref().err().map(|e| format!("{e:#}")),
                     );
+                    state.stream = Some(opened?);""",
+     1, "Voice: report a microphone that does not start (new listener)"),
+    ("src/server/audio_service.rs",
+     """            None => {
+                state.stream = Some(play(&sp)?);
+            }""",
+     """            None => {
+                let opened = play(&sp);
+                #[cfg(windows)]
+                crate::apnadesk_voice::capture_result(
+                    opened.as_ref().err().map(|e| format!("{e:#}")),
+                );
+                state.stream = Some(opened?);
+            }""",
+     1, "Voice: report a microphone that does not start (restart)"),
+    ("src/server/audio_service.rs",
+     """                    audio_capture::rechannel(packet, config.device_channel, rechannel_buffer);
+                sender.submit(packet);""",
+     """                    audio_capture::rechannel(packet, config.device_channel, rechannel_buffer);
+                #[cfg(windows)]
+                if crate::apnadesk_voice::muted() {
+                    sender.submit(&vec![0.; packet.len()]);
+                    return;
+                }
+                sender.submit(packet);""",
+     1, "Voice: mute"),
+    ("src/ipc.rs",
+     """                    value = crate::audio_service::get_voice_call_input_device();
+                } else if name == "unlock-pin" {""",
+     """                    value = crate::audio_service::get_voice_call_input_device();
+                } else if name.starts_with("apnadesk-") {
+                    #[cfg(windows)]
+                    {
+                        value = match name.strip_prefix(crate::live_class::SIGN_REQUEST) {
+                            Some(nonce) => crate::live_class::sign_request(nonce),
+                            None => crate::apnadesk_voice::status(&name),
+                        };
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        value = None;
+                    }
+                } else if name == "unlock-pin" {""",
+     1, "IPC: voice status and Live Class signature"),
+    ("src/ipc.rs",
+     """                    crate::audio_service::set_voice_call_input_device(Some(value), true);
+                } else if name == "unlock-pin" {""",
+     """                    #[cfg(windows)]
+                    if crate::apnadesk_voice::command(&value) {
+                        return;
+                    }
                     crate::audio_service::set_voice_call_input_device(Some(value), true);
-                } else if name == "unlock-pin" {''',
-     1, "Voice: save the client's microphone"),
+                } else if name == "unlock-pin" {""",
+     1, "IPC: mute, speaker and saved microphone on the client's PC"),
+    ("src/ipc.rs",
+     "\nasync fn get_config_async(name: &str, ms_timeout: u64)",
+     "\npub(crate) async fn get_config_async(name: &str, ms_timeout: u64)",
+     1, "IPC: let Live Class ask for its signature"),
     ("src/flutter_ffi.rs",
      "        crate::audio_service::set_voice_call_input_device(Some(_device), true);",
-     '''        hbb_common::config::LocalConfig::set_option(
-            crate::audio_service::OPTION_VOICE_MIC.to_owned(),
-            _device.clone(),
-        );
-        crate::audio_service::set_voice_call_input_device(Some(_device), true);''',
-     1, "Voice: save the technician's microphone"),
+     """        #[cfg(windows)]
+        if crate::apnadesk_voice::command(&_device) {
+            return;
+        }
+        crate::audio_service::set_voice_call_input_device(Some(_device), true);""",
+     1, "Voice: mute, speaker and saved microphone on the technician's PC"),
+    ("src/flutter_ffi.rs",
+     """pub fn main_get_common(key: String) -> String {
+""",
+     """pub fn main_get_common(key: String) -> String {
+    #[cfg(windows)]
+    if key.starts_with("apnadesk-") {
+        return crate::apnadesk_voice::status(&key).unwrap_or_default();
+    }
+""",
+     1, "Voice status for the UI"),
     ("src/server/connection.rs",
-     '''                crate::audio_service::set_voice_call_input_device(
+     """                crate::audio_service::set_voice_call_input_device(
                     crate::get_default_sound_input(),
                     false,
-                );''',
-     '''                let mic = crate::audio_service::preferred_voice_input();
-                log::info!("Voice call accepted, microphone: {mic:?}");
-                crate::audio_service::set_voice_call_input_device(mic, false);''',
-     1, "Voice: client side uses the preferred microphone"),
+                );""",
+     """                #[cfg(windows)]
+                crate::apnadesk_voice::begin();
+                #[cfg(not(windows))]
+                crate::audio_service::set_voice_call_input_device(
+                    crate::get_default_sound_input(),
+                    false,
+                );""",
+     1, "Voice: client side start"),
     ("src/client/io_loop.rs",
      "            crate::audio_service::set_voice_call_input_device(get_default_sound_input(), false);",
-     '''            let mic = crate::audio_service::preferred_voice_input();
-            log::info!("Voice call started, microphone: {mic:?}");
-            if mic.is_none() {
+     """            #[cfg(windows)]
+            if crate::apnadesk_voice::begin().is_none() {
                 // Upstream would silently send this PC's system sound instead.
+                crate::audio_service::set_voice_call_input_device(None, true);
                 self.handler.msgbox(
                     "custom-nocancel",
                     "Voice call",
-                    "No microphone found. Connect one, then start the call again.",
+                    "No microphone was found, so the other person cannot hear you. Connect one, then start the call again.",
                     "",
                 );
                 return None;
             }
-            crate::audio_service::set_voice_call_input_device(mic, false);''',
-     1, "Voice: technician side uses the preferred microphone, warns if none"),
+            #[cfg(not(windows))]
+            crate::audio_service::set_voice_call_input_device(get_default_sound_input(), false);""",
+     1, "Voice: technician side start, warns if no microphone"),
+    ("src/client.rs",
+     """        let device = AUDIO_HOST
+            .default_output_device()
+            .with_context(|| "Failed to get default output device")?;
+        log::info!(
+            "Using default output device: \\"{}\\"",""",
+     """        #[cfg(windows)]
+        let device = crate::apnadesk_voice::output_device();
+        #[cfg(not(windows))]
+        let device = AUDIO_HOST.default_output_device();
+        let device = device.with_context(|| "Failed to get default output device")?;
+        #[cfg(windows)]
+        {
+            self.playback_recovery.output_changes = crate::apnadesk_voice::output_changes();
+        }
+        log::info!(
+            "Using output device: \\"{}\\"",""",
+     1, "Speaker: use the chosen one"),
+    ("src/client.rs",
+     """        let mut audio_handler = AudioHandler::default();
+        loop {
+            #[cfg(target_os = "windows")]""",
+     """        let mut audio_handler = AudioHandler::default();
+        #[cfg(target_os = "windows")]
+        let alive = Arc::new(());
+        #[cfg(target_os = "windows")]
+        crate::apnadesk_voice::watch_output(Arc::downgrade(&alive));
+        loop {
+            #[cfg(target_os = "windows")]""",
+     1, "Speaker: watch for changes while playing"),
+    ("src/client/audio_playback_recovery.rs",
+     "    pending_output: Option<Box<AudioHandler>>,\n}",
+     "    pending_output: Option<Box<AudioHandler>>,\n    pub(super) output_changes: usize,\n}",
+     1, "Speaker: remember which device is open"),
+    ("src/client/audio_playback_recovery.rs",
+     "            self.playback_recovery.report_pending() || self.playback_start_timed_out(now)",
+     """            self.playback_recovery.report_pending()
+                || self.playback_start_timed_out(now)
+                || (self.audio_stream.is_some()
+                    && self.playback_recovery.output_changes
+                        != crate::apnadesk_voice::output_changes())""",
+     1, "Speaker: move to the new device during a call"),
     # "Mute" on the technician's toolbar means "do not play remote sound to me".
     # Upstream also used it to drop the technician's own voice at the client.
     ("src/server/connection.rs",
@@ -235,6 +338,145 @@ fn get_audio_input() -> String {''',
     }
 ''',
      1, "Guard remote keyboard"),
+    # ---- remote screen fits the window -----------------------------------------
+    (f"{HBB}/config.rs",
+     'keys::OPTION_VIEW_STYLE => self.get_string(key, "original", vec!["adaptive"]),',
+     'keys::OPTION_VIEW_STYLE => self.get_string(key, "adaptive", vec!["original"]),',
+     1, "Fit to window by default"),
+    ("src/client.rs",
+     """        let config = self.load_config();
+        self.remember = !config.password.is_empty();""",
+     """        let mut config = self.load_config();
+        // ApnaDesk: every session opens fitted to the window, also for PCs
+        // saved earlier with another view. It can still be changed in a session.
+        config.view_style = "adaptive".to_owned();
+        self.remember = !config.password.is_empty();""",
+     1, "Fit to window at the start of every session"),
+    # ---- session toolbar -------------------------------------------------------
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     "    _pin = RxBool(false);",
+     "    _pin = RxBool(true); // ApnaDesk: stays in place unless the user unpins it",
+     1, "Toolbar: pinned by default"),
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     "        _pin = RxBool(m['pin'] ?? false);",
+     "        _pin = RxBool(m['pinned'] ?? true);",
+     1, "Toolbar: ignore the old saved state"),
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     "jsonEncode({'pin': _pin.value})",
+     "jsonEncode({'pinned': _pin.value})",
+     1, "Toolbar: save the new state"),
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     """      collapse.value = results[0] ?? false;
+      hide.value = results[1] ?? false;""",
+     """      // ApnaDesk: always start open and visible. A state saved as collapsed
+      // or hidden is switched off, so the menu items stay in step with it.
+      if (results[0] ?? false) {
+        bind.sessionToggleOption(
+            sessionId: sessionId, value: kOptionCollapseToolbar);
+      }
+      if (results[1] ?? false) {
+        bind.sessionToggleOption(
+            sessionId: sessionId, value: kOptionHideToolbar);
+      }
+      collapse.value = false;
+      hide.value = false;""",
+     1, "Toolbar: always start open"),
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     "  static const double buttonSize = 32;\n  static const double buttonHMargin = 2;",
+     "  static const double buttonSize = 38;\n  static const double buttonHMargin = 6;",
+     1, "Toolbar: larger and wider"),
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     """      return [
+        audioInput,
+        Divider(),
+        MenuButton(
+          child: Text(translate('Stop voice call')),""",
+     """      final muted =
+          bind.mainGetCommonSync(key: 'apnadesk-voice-muted') == 'Y';
+      return [
+        MenuButton(
+          child: Text(muted ? 'Unmute my microphone' : 'Mute my microphone'),
+          onPressed: () => voiceCommand(false, muted ? 'unmute' : 'mute'),
+          ffi: ffi,
+        ),
+        MenuButton(
+          child: Text('Microphone and speaker...'),
+          onPressed: () {
+            final ctx = globalKey.currentContext;
+            if (ctx != null) showVoiceDevices(ctx, false);
+          },
+          ffi: ffi,
+        ),
+        Divider(),
+        MenuButton(
+          child: Text(translate('Stop voice call')),""",
+     1, "Voice menu: mute and devices"),
+    ("flutter/lib/desktop/widgets/remote_toolbar.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
+     1, "Voice menu: import"),
+    ("flutter/lib/models/chat_model.dart",
+     "    _voiceCallStatus.value = VoiceCallStatus.connected;\n",
+     """    _voiceCallStatus.value = VoiceCallStatus.connected;
+    if (isWindows) {
+      // Say so when the microphone did not start, instead of a silent call.
+      Future.delayed(const Duration(seconds: 4), () {
+        final error = bind.mainGetCommonSync(key: 'apnadesk-voice-error');
+        if (error.isNotEmpty) {
+          showToast(error, timeout: const Duration(seconds: 8));
+        }
+      });
+    }
+""",
+     1, "Voice: show the technician a microphone problem"),
+    # ---- client window: calls and Accept ---------------------------------------
+    # Upstream blocks this whole window while the technician's mouse is moving.
+    # A popup that opens under their pointer then ignored the client's own click.
+    # On Windows apnadesk_guard.rs already stops the technician's clicks here.
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """bool allowRemoteCMModification() {
+""",
+     """bool allowRemoteCMModification() {
+  if (isWindows) return true;
+""",
+     1, "Client window: never ignore the client's own click"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
+     1, "Client window: import"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "          offstage: !showElevation || !showAccept,",
+     "          offstage: true, // ApnaDesk: one Accept button only",
+     1, "Client window: one Accept button"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "            text: 'Elevate',",
+     "            text: 'Allow admin access',",
+     1, "Client window: clear admin button"),
+    ("flutter/lib/models/server_model.dart",
+     """            Future.delayed(Duration.zero, () {
+              windowOnTop(null);
+            });
+          }""",
+     """            cmHiddenTimer?.cancel(); // or it would hide the call
+            cmHiddenTimer = null;
+            Future.delayed(Duration.zero, showIncomingCall);
+          }""",
+     1, "Client window: always show an incoming call"),
+    ("flutter/lib/models/server_model.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
+     1, "Client window: import for calls"),
+    # ---- Live Class ------------------------------------------------------------
+    (f"{HBB}/lib.rs", "pub mod verifier;", "pub mod verifier;\npub mod apnadesk_tunnel;",
+     1, "Live Class: secure bridge"),
+    ("src/core_main.rs",
+     '        } else if args[0] == "--whiteboard" {',
+     """        } else if args[0] == "--live-class" {
+            #[cfg(windows)]
+            crate::live_class::run(&args);
+            return None;
+        } else if args[0] == "--whiteboard" {""",
+     1, "Live Class: start option"),
     # ---- accept popup --------------------------------------------------------
     ("flutter/lib/main.dart",
      "kConnectionManagerWindowSizeClosedChat, Alignment.topRight);",
@@ -312,13 +554,32 @@ fn get_audio_input() -> String {''',
             icon: Icon(Icons.settings, size: 18),
             label: Text('Settings'),
           ),
+          const LiveClassButton(),
         ]),
       ),""",
-     1, "Version and Settings button"),
+     1, "Version, Settings and Live Class buttons"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_live_class.dart';\n",
+     1, "Live Class button: import"),
+]
+
+# (file, first line, first line AFTER the part, new text, label)
+REGIONS = [
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "        Offstage(\n          offstage: !client.inVoiceCall,",
+     "        Offstage(\n          offstage: !client.fromSwitch,",
+     "        CmVoiceCallBar(client: client),\n",
+     "Client window: Answer, Mute, Devices, End call"),
 ]
 
 COPIES = [
     ("src/apnadesk_guard.rs", "src/server/apnadesk_guard.rs"),
+    ("src/apnadesk_voice.rs", "src/apnadesk_voice.rs"),
+    ("src/live_class.rs", "src/live_class.rs"),
+    ("src/apnadesk_tunnel.rs", f"{HBB}/apnadesk_tunnel.rs"),
+    ("dart/apnadesk_voice.dart", "flutter/lib/desktop/widgets/apnadesk_voice.dart"),
+    ("dart/apnadesk_live_class.dart", "flutter/lib/desktop/widgets/apnadesk_live_class.dart"),
     ("apnadesk.ico", "flutter/windows/runner/resources/app_icon.ico"),
     ("apnadesk.ico", "res/icon.ico"),
     ("apnadesk.ico", "res/tray-icon.ico"),
@@ -334,7 +595,7 @@ def main():
         text = path.read_bytes().decode("utf-8")
         if "\r\n" in text:
             old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
-        if text.count(new) == count and text.count(old) in (0, count) and (
+        if text.count(new) >= count and text.count(old) in (0, count) and (
                 old not in text or old in new):
             print(f"SKIP (already applied): {label}")
             continue
@@ -343,12 +604,35 @@ def main():
             sys.exit(f"PATCH FAILED {rel}: {label}: expected {count} match(es), found {found}")
         path.write_bytes(text.replace(old, new).encode("utf-8"))
         print(f"PATCHED {rel}: {label}")
+    for rel, start, end, new, label in REGIONS:
+        path = ROOT / rel
+        raw = path.read_bytes().decode("utf-8")
+        crlf = "\r\n" in raw
+        text = raw.replace("\r\n", "\n")
+        if new in text and start not in text:
+            print(f"SKIP (already applied): {label}")
+            continue
+        if text.count(start) != 1 or text.count(end) != 1 or text.index(start) > text.index(end):
+            sys.exit(f"PATCH FAILED {rel}: {label}: start or end not found")
+        text = text[:text.index(start)] + new + text[text.index(end):]
+        path.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
+        print(f"PATCHED {rel}: {label}")
     for src, dst in COPIES:
         source, target = ASSETS / src, ROOT / dst
         if not source.exists() or not target.parent.exists():
             sys.exit(f"COPY FAILED: {src} -> {dst}")
         shutil.copyfile(source, target)
         print(f"COPIED {src} -> {dst}")
+    # Public certificate from class-server/setup.sh. Without it the app builds
+    # normally and the Live Class button stays hidden.
+    ca = ASSETS / "class-ca.pem"
+    pem = ca.read_bytes() if ca.exists() else b""
+    if b"PRIVATE KEY" in pem:
+        sys.exit("class-ca.pem contains a PRIVATE KEY. Use certs/class-ca.pem.")
+    if pem and b"-----BEGIN CERTIFICATE-----" not in pem:
+        sys.exit("class-ca.pem is not a certificate")
+    (ROOT / HBB / "apnadesk_class_ca.pem").write_bytes(pem)
+    print("Live Class: ON" if pem else "Live Class: hidden (no apnadesk-assets/class-ca.pem)")
     print(f"ApnaDesk {VERSION}: all patches applied")
 
 
