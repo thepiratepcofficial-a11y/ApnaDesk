@@ -17,7 +17,7 @@ import { createRelay, parsePorts, splitter } from './relay.mjs';
 
 const env = process.env;
 const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
-const VERSION = '0.1.4';
+const VERSION = '0.1.6';
 const LK_KEY = need('LIVEKIT_API_KEY');
 const LK_SECRET = need('LIVEKIT_API_SECRET');
 const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
@@ -295,7 +295,7 @@ const FILES = new Map([['/', 'index.html'], ['/app.js', 'app.js'], ['/style.css'
   .map(([u, f]) => [u, { body: readFileSync(path.join(PUBLIC, f)), type: TYPES[path.extname(f)] }]));
 const SECURE = {
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store', 'x-frame-options': 'DENY',
-  'content-security-policy': "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://*.localhost:*; media-src 'self' blob: mediastream:; img-src 'self' data:; worker-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'content-security-policy': "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ws://*.localhost:*; media-src 'self' blob: mediastream:; img-src 'self' data:; worker-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 
 // Only the app's local bridge may talk to us. This stops a website in the
