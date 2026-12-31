@@ -10,7 +10,7 @@ Free, open-source remote support and live classes for Windows 10 and 11 (64-bit)
 
 ## Download
 
-Get `ApnaDesk-Setup.exe` from [Releases](https://github.com/thepiratepcofficial-a11y/ApnaDesk/releases). Each release lists its SHA-256.
+Get `ApnaDesk-Setup.exe` from [Releases](https://github.com/thepiratepcofficial-a11y/ApnaDesk/releases). Each release lists its SHA-256. See also the [code signing policy](#code-signing-policy).
 
 ## Stay safe
 
@@ -30,6 +30,17 @@ Run the **ApnaDesk Windows** workflow in GitHub Actions. It applies the changes 
 
 See [PRIVACY.md](PRIVACY.md).
 
+## Uninstall
+
+Windows Settings > Apps > Installed apps > ApnaDesk > Uninstall. This also removes the ApnaDesk service and its firewall rule.
+
 ## Code signing policy
 
-Releases are not code-signed yet. When signing starts, this section will name the certificate provider and the people who review and approve each release. Releases are built only by GitHub Actions from this repository.
+**Status: releases are not signed yet.** Windows 11 Smart App Control may block them. If that happens, please keep Smart App Control on and do not install this release on that PC.
+
+We plan to apply to SignPath Foundation. If the project is accepted, this applies to every signed release: Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [thepiratepcofficial-a11y](https://github.com/thepiratepcofficial-a11y). Every change from anyone else is reviewed before it is merged.
+- **Approver:** [thepiratepcofficial-a11y](https://github.com/thepiratepcofficial-a11y). Every signing request is approved by hand.
+- Releases are built only by GitHub Actions from this repository. Files made on a private PC are never signed or published.
+- **Privacy:** ApnaDesk contacts the ApnaDesk server to register an ID and connect two PCs. See the [privacy policy](PRIVACY.md).

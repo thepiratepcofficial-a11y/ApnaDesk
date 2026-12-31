@@ -842,6 +842,67 @@ Uint8List _padCursor(Uint8List data, int size) {
      'VALUE "ProductName", "RustDesk"',
      'VALUE "ProductName", "ApnaDesk"',
      1, "Exe product name"),
+    # The exe is ours, not a RustDesk release: say so. The copyright line stays.
+    ("flutter/windows/runner/Runner.rc",
+     'VALUE "CompanyName", "Purslane Tech Pte. Ltd."',
+     'VALUE "CompanyName", "ApnaDesk"',
+     1, "Exe company"),
+    ("flutter/windows/runner/Runner.rc",
+     'VALUE "InternalName", "rustdesk"',
+     'VALUE "InternalName", "ApnaDesk"',
+     1, "Exe internal name"),
+    ("flutter/windows/runner/Runner.rc",
+     'VALUE "OriginalFilename", "rustdesk.exe"',
+     'VALUE "OriginalFilename", "ApnaDesk.exe"',
+     1, "Exe original file name"),
+    ("flutter/windows/runner/Runner.rc",
+     "#define VERSION_AS_STRING FLUTTER_VERSION\n",
+     f'#define VERSION_AS_STRING "{VERSION}"\n',
+     1, "Exe version text"),
+    ("flutter/windows/runner/Runner.rc",
+     "#define VERSION_AS_NUMBER FLUTTER_VERSION_MAJOR,FLUTTER_VERSION_MINOR,FLUTTER_VERSION_PATCH,FLUTTER_VERSION_BUILD\n",
+     f"#define VERSION_AS_NUMBER {VERSION.replace('.', ',')},0\n",
+     1, "Exe version number"),
+    # ---- Microsoft Store edition ----------------------------------------------
+    # Store apps live in Program Files\\WindowsApps. They must not offer "Install"
+    # or "elevate": that would start an unsigned copy, or a service the Store forbids.
+    (f"{HBB}/config.rs",
+     """pub fn is_disable_installation() -> bool {
+    is_some_hard_opton("disable-installation")
+}
+""",
+     """pub fn is_disable_installation() -> bool {
+    is_some_hard_opton("disable-installation") || is_store_app()
+}
+
+/// ApnaDesk: true when this copy came from Microsoft Store.
+pub fn is_store_app() -> bool {
+    #[cfg(windows)]
+    {
+        lazy_static::lazy_static! {
+            static ref STORE: bool = std::env::current_exe().map_or(false, |p| {
+                p.components()
+                    .any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+            });
+        }
+        *STORE
+    }
+    #[cfg(not(windows))]
+    false
+}
+""",
+     1, "Store edition: no Install button"),
+    ("src/ui_cm_interface.rs",
+     "    return !crate::platform::is_installed();\n",
+     "    return !crate::platform::is_installed() && !hbb_common::config::is_store_app();\n",
+     1, "Store edition: no Accept and elevate"),
+    ("src/server/connection.rs",
+     "            if !crate::platform::is_installed() && !portable_client::running() {\n",
+     "            if !crate::platform::is_installed()\n"
+     "                && !hbb_common::config::is_store_app()\n"
+     "                && !portable_client::running()\n"
+     "            {\n",
+     1, "Store edition: no elevation from the technician"),
     ("flutter/windows/runner/main.cpp",
      'std::wstring app_name = L"RustDesk";',
      'std::wstring app_name = L"ApnaDesk";',
