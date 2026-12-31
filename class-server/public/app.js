@@ -17,6 +17,23 @@ history.replaceState(null, '', '/'); // the ticket must not stay in the address
 const saved = (() => { try { return JSON.parse(sessionStorage.getItem('class') || 'null') || {}; } catch { return {}; } })();
 const isHost = (params.get('role') || saved.role) === 'host';
 const APP_VERSION = params.get('app') || saved.app || '';
+// Small service of the ApnaDesk app on this PC, for the windows on the desktop.
+const CTL = Number(params.get('ctl') || saved.ctl || 0), CTL_KEY = params.get('ck') || saved.ck || '';
+function windows(action) { // hide | show | flash
+  if (!CTL || !CTL_KEY) return;
+  fetch(`http://127.0.0.1:${CTL}/${action}/${CTL_KEY}`, { method: 'POST' })
+    .then((r) => { if (!r.ok) throw new Error(`status ${r.status}`); })
+    .catch((e) => {
+      failed(`windows ${action}`, e);
+      if (action === 'hide') toast('ApnaDesk windows could not be minimised. Please minimise them yourself.', 12000);
+    });
+}
+let desktopCleared = false;
+function clearDesktop(on) {
+  if (!isHost || on === desktopCleared) return;
+  desktopCleared = on;
+  windows(on ? 'hide' : 'show');
+}
 
 let session = '', me = '', room = null, hostPid = '', timer = 0, known = new Set(), busy = false, closing = false, changes = 0;
 let people = new Map(); // host only: pid -> { name, id }
@@ -124,7 +141,7 @@ function fine(what) { if (trouble.delete(what)) drawTrouble(); }
 // the question appears again. The class goes on: we carry our session across.
 async function askAgain(what) {
   if (trouble.get(what)?.hop) {
-    const p = new URLSearchParams({ hop: HOP + 1, role: isHost ? 'host' : 'student', session, me, app: APP_VERSION, want: what,
+    const p = new URLSearchParams({ hop: HOP + 1, role: isHost ? 'host' : 'student', session, me, app: APP_VERSION, ctl: CTL, ck: CTL_KEY, want: what,
       name: formOf().name.value, host: $('join-form').host.value, title: $('host-form').elements.title.value });
     moving = closing = true;
     await room?.disconnect().catch(() => {});
@@ -221,6 +238,7 @@ const formOf = () => $(isHost ? 'host-form' : 'join-form').elements;
 const homeForm = () => (isHost ? 'host-form' : 'join-form');
 async function finish(text) {
   clearInterval(timer); timer = 0;
+  clearDesktop(false);
   const r = room; room = null; people.clear(); known.clear();
   await r?.disconnect();
   if (document.fullscreenElement) document.exitFullscreen();
@@ -314,8 +332,8 @@ async function enter({ token, media }) {
     .on(RoomEvent.ParticipantDisconnected, () => { limitMyCamera(); render(); })
     .on(RoomEvent.TrackMuted, (pub, p) => { if (p === r.localParticipant && pub.source === Track.Source.Microphone) controls(); render(); })
     .on(RoomEvent.TrackUnmuted, render)
-    .on(RoomEvent.LocalTrackPublished, () => { limitMyCamera(); controls(); render(); })
-    .on(RoomEvent.LocalTrackUnpublished, () => { controls(); render(); })
+    .on(RoomEvent.LocalTrackPublished, (pub) => { if (pub.source === Track.Source.ScreenShare) clearDesktop(true); limitMyCamera(); controls(); render(); })
+    .on(RoomEvent.LocalTrackUnpublished, (pub) => { if (pub.source === Track.Source.ScreenShare) clearDesktop(false); controls(); render(); })
     .on(RoomEvent.ActiveSpeakersChanged, render)
     .on(RoomEvent.Reconnecting, () => toast('Connection is weak. Reconnecting…', 15000))
     .on(RoomEvent.Reconnected, () => toast('Connected again'))
@@ -343,6 +361,7 @@ async function enter({ token, media }) {
   if ($('use-cam').checked) await turnOn('Camera', true);
 }
 async function rejoin() {
+  clearDesktop(false); // the screen is not shared any more
   toast('Connection lost. Trying again…', 15000);
   const lost = room;
   for (let i = 0; i < 20 && room === lost && timer; i++) {
@@ -411,7 +430,7 @@ function renderHost(s) {
   people = new Map(s.members.map((m) => [m.pid, m]));
   const fresh = s.waiting.filter((w) => !known.has(w.pid));
   known = new Set(s.waiting.map((w) => w.pid));
-  if (fresh.length) { chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput')); toast(`${fresh[0].name} wants to join`); }
+  if (fresh.length) { chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput')); toast(`${fresh[0].name} wants to join`); if (desktopCleared) windows('flash'); }
   document.title = s.waiting.length ? `(${s.waiting.length}) wants to join - Live Class` : 'ApnaDesk Live Class';
   show('requests', s.waiting.length > 0); $('req-count').textContent = `(${s.waiting.length})`;
   if ([...$('req-list').children].map((n) => n.dataset.pid).join() !== s.waiting.map((w) => w.pid).join()) {
@@ -500,7 +519,7 @@ async function start() {
       session = r.session; me = r.id.replace(/(\d)(?=(\d{3})+$)/g, '$1 ');
     }
     step('server', 'ok'); step('signed', 'ok');
-    try { sessionStorage.setItem('class', JSON.stringify({ session, me, role: isHost ? 'host' : 'student', app: APP_VERSION })); } catch { /* not important */ }
+    try { sessionStorage.setItem('class', JSON.stringify({ session, me, role: isHost ? 'host' : 'student', app: APP_VERSION, ctl: CTL, ck: CTL_KEY })); } catch { /* not important */ }
     $('myid').textContent = `Your ApnaDesk ID: ${me}`;
   } catch (e) {
     if (e.status) { step('server', 'ok'); step('signed', 'bad'); } else step('server', 'bad');
