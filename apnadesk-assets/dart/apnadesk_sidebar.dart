@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/apnadesk_access.dart';
 import 'package:flutter_hbb/desktop/widgets/apnadesk_live_class.dart';
 import 'package:flutter_hbb/desktop/widgets/apnadesk_record.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -62,8 +63,8 @@ class ApnaSidebar extends StatelessWidget {
               },
             ),
           ]),
-          note('Give this ID to your technician. Nobody can connect until you '
-              'click Accept.'),
+          SavedAccessSection(
+              quiet: TextStyle(fontSize: 12, height: 1.35, color: quiet)),
           const RecordCollector(),
           const LiveClassSection(),
           const SizedBox(height: 18),
