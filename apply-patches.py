@@ -10,6 +10,7 @@ unless bridge.yml also runs this script.
 """
 import pathlib
 import shutil
+import zipfile
 import sys
 
 ROOT = pathlib.Path.cwd()
@@ -118,6 +119,10 @@ PATCHES = [
     ("src/lib.rs", "mod kcp_stream;",
      '#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]\n'
      "mod apnadesk_voice;\n"
+     '#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]\n'
+     "mod apnadesk_echo;\n"
+     '#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]\n'
+     "mod apnadesk_record;\n"
      "#[cfg(windows)]\nmod live_class;\n"
      "mod kcp_stream;",
      1, "Register the voice and Live Class modules"),
@@ -158,12 +163,329 @@ PATCHES = [
                 sender.submit(packet);""",
      """                    audio_capture::rechannel(packet, config.device_channel, rechannel_buffer);
                 #[cfg(windows)]
-                if crate::apnadesk_voice::muted() {
-                    sender.submit(&vec![0.; packet.len()]);
-                    return;
-                }
+                let packet = if crate::apnadesk_voice::active() {
+                    let cleaned = echo
+                        .get_or_insert_with(|| {
+                            crate::apnadesk_echo::EchoCanceller::new(
+                                config.output_rate,
+                                config.encode_channel,
+                            )
+                        })
+                        .process(packet);
+                    if crate::apnadesk_voice::silent() {
+                        sender.submit(&vec![0.; cleaned.len()]);
+                        return;
+                    }
+                    cleaned
+                } else {
+                    *echo = None;
+                    packet
+                };
                 sender.submit(packet);""",
-     1, "Voice: mute"),
+     1, "Voice: echo cancellation and mute"),
+    ("src/server/audio_service.rs",
+     """        sender: audio_capture_queue::CapturePcmSender,
+        rechannel_buffer: Vec<f32>,
+    }""",
+     """        sender: audio_capture_queue::CapturePcmSender,
+        rechannel_buffer: Vec<f32>,
+        #[cfg(windows)]
+        echo: Option<crate::apnadesk_echo::EchoCanceller>,
+    }""",
+     1, "Voice: echo canceller field"),
+    ("src/server/audio_service.rs",
+     """                rechannel_buffer: Vec::with_capacity(
+                    capture_packet_layout(config.output_rate, config.encode_channel)?.1,
+                ),
+""",
+     """                rechannel_buffer: Vec::with_capacity(
+                    capture_packet_layout(config.output_rate, config.encode_channel)?.1,
+                ),
+                #[cfg(windows)]
+                echo: None,
+""",
+     1, "Voice: echo canceller start"),
+    ("src/server/audio_service.rs",
+     """            let rechannel_buffer = &mut self.rechannel_buffer;
+""",
+     """            let rechannel_buffer = &mut self.rechannel_buffer;
+            #[cfg(windows)]
+            let echo = &mut self.echo;
+""",
+     1, "Voice: echo canceller use"),
+    ("src/client.rs",
+     """        config: &StreamConfig,
+        device: &Device,
+    ) -> ResultType<()> {
+        self.device_channel = config.channels;""",
+     """        config: &StreamConfig,
+        device: &Device,
+    ) -> ResultType<()>
+    where
+        f32: cpal::FromSample<T>,
+    {
+        self.device_channel = config.channels;""",
+     1, "Voice: speaker sound can be read"),
+    ("src/client.rs",
+     """        let timeout = None;
+        let stream = device.build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                playback_writer.write_output(data);
+""",
+     """        let timeout = None;
+        #[cfg(windows)]
+        let far = crate::apnadesk_echo::FarStream::new(config.sample_rate.0, config.channels);
+        let stream = device.build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                playback_writer.write_output(data);
+                #[cfg(windows)]
+                far.played(
+                    data.iter()
+                        .map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s)),
+                );
+""",
+     1, "Voice: give the speaker sound to the echo canceller"),
+    ("Cargo.toml",
+     """[target.'cfg(not(target_os = "linux"))'.dependencies]
+""",
+     """[target.'cfg(not(target_os = "linux"))'.dependencies]
+aec3 = { package = "apnadesk_aec3", path = "libs/apnadesk_aec3" }
+""",
+     1, "Voice: echo canceller library"),
+    ("Cargo.lock",
+     """ "android-wakelock",
+ "android_logger",
+ "arboard",
+""",
+     """ "android-wakelock",
+ "android_logger",
+ "apnadesk_aec3",
+ "arboard",
+""",
+     1, "Voice: echo canceller library (lock)"),
+    ("Cargo.lock",
+     """[[package]]
+name = "arboard"
+""",
+     """[[package]]
+name = "apnadesk_aec3"
+version = "0.1.5"
+dependencies = [
+ "crossbeam-channel",
+ "log",
+ "num-complex",
+ "rustfft",
+]
+
+[[package]]
+name = "arboard"
+""",
+     1, "Voice: echo canceller library (lock entry)"),
+    # ---- recording ---------------------------------------------------------------
+    ("libs/scrap/src/common/record.rs",
+     "const MIN_SECS: u64 = 1;",
+     '#[path = "apnadesk_record_state.rs"]\npub mod apnadesk_state;\n\nconst MIN_SECS: u64 = 1;',
+     1, "Recording: status"),
+    ("libs/scrap/src/common/record.rs",
+     """    pub fn new(ctx: RecorderContext) -> ResultType<Self> {
+        Ok(Self {""",
+     """    pub fn new(ctx: RecorderContext) -> ResultType<Self> {
+        apnadesk_state::armed();
+        Ok(Self {""",
+     1, "Recording: waiting for the first picture"),
+    ("libs/scrap/src/common/record.rs",
+     "            self.send_state(RecordState::NewFile(ctx2.filename.clone()));",
+     "            apnadesk_state::started(&ctx2.filename);\n"
+     "            self.send_state(RecordState::NewFile(ctx2.filename.clone()));",
+     1, "Recording: started"),
+    ("libs/scrap/src/common/record.rs",
+     """log::error!("check failed: {:?}", res);""",
+     """log::error!("check failed: {:?}", res);
+            if let Err(e) = res.as_ref() {
+                apnadesk_state::failed("", &e.to_string());
+            }""",
+     2, "Recording: reason when it does not start"),
+    ("libs/scrap/src/common/record.rs",
+     """        let res = self.check(w, h, format);
+        if res.is_err() {
+            self.check_failed = true;
+""",
+     """        // A file is made only when there is a full picture to put in it.
+        if self.pts.is_none() && !has_key_frame(frame) {
+            bail!("waiting for a key frame");
+        }
+        let res = self.check(w, h, format);
+        if res.is_err() {
+            self.check_failed = true;
+""",
+     1, "Recording: no empty files"),
+    ("libs/scrap/src/common/record.rs",
+     "struct WebmRecorder {\n",
+     """fn has_key_frame(frame: &video_frame::Union) -> bool {
+    let list = match frame {
+        video_frame::Union::Vp8s(x)
+        | video_frame::Union::Vp9s(x)
+        | video_frame::Union::Av1s(x)
+        | video_frame::Union::H264s(x)
+        | video_frame::Union::H265s(x) => x,
+        _ => return false,
+    };
+    list.frames.iter().any(|f| f.key)
+}
+
+fn apnadesk_finished(filename: &str, state: &RecordState) {
+    let kept = matches!(state, RecordState::WriteTail)
+        && std::fs::metadata(filename).map_or(false, |m| m.len() > 0);
+    apnadesk_state::finished(filename, kept);
+}
+
+struct WebmRecorder {
+""",
+     1, "Recording: key frame check"),
+    ("libs/scrap/src/common/record.rs",
+     """        }
+        self.ctx.tx.as_ref().map(|tx| tx.send(state));""",
+     """        }
+        apnadesk_finished(&self.ctx2.filename, &state);
+        self.ctx.tx.as_ref().map(|tx| tx.send(state));""",
+     2, "Recording: saved"),
+    ("src/client.rs",
+     """        } else {
+            self.recorder = Default::default();
+        }
+
+        self.record = start;""",
+     """        } else {
+            self.recorder = Default::default();
+            scrap::record::apnadesk_state::disarmed();
+        }
+
+        self.record = start;""",
+     1, "Recording: stopped"),
+    ("src/server/video_service.rs",
+     """        &Config::get_option("allow-auto-record-incoming"),
+    );
+    let client_record = video_qos.record();""",
+     """        &Config::get_option("allow-auto-record-incoming"),
+    );
+    #[cfg(windows)]
+    let own_record = crate::apnadesk_record::wanted();
+    #[cfg(windows)]
+    let record_incoming = record_incoming || own_record;
+    let client_record = video_qos.record();""",
+     1, "Recording: the client's own button"),
+    ("src/server/video_service.rs",
+     """        #[cfg(windows)]
+        if last_portable_service_running != crate::portable_service::client::running() {""",
+     """        #[cfg(windows)]
+        if own_record != crate::apnadesk_record::wanted() {
+            log::info!("switch due to own recording changed");
+            bail!("SWITCH");
+        }
+        #[cfg(windows)]
+        if last_portable_service_running != crate::portable_service::client::running() {""",
+     1, "Recording: start and stop at once"),
+    ("src/server/connection.rs",
+     """        self.closed = true;
+        #[cfg(windows)]
+        self.privacy_preparation.take();
+""",
+     """        self.closed = true;
+        #[cfg(windows)]
+        self.privacy_preparation.take();
+        // Never carry the client's own recording over into the next session.
+        #[cfg(windows)]
+        {
+            let me = self.inner.id();
+            if !AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_id != me) {
+                crate::apnadesk_record::set(false);
+            }
+        }
+""",
+     1, "Recording: ends with the last session"),
+    ("flutter/lib/desktop/pages/remote_page.dart",
+     """    // Its own listener: turning the flag must not rebuild the page, which
+""",
+     """    paints.add(
+        Positioned(bottom: 10, left: 10, child: RecordBadge(ffi: _ffi)));
+    // Its own listener: turning the flag must not rebuild the page, which
+""",
+     1, "Recording: timer and saved message"),
+    ("flutter/lib/desktop/pages/remote_page.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_record.dart';\n",
+     1, "Recording: import"),
+    # ---- remote pointer ------------------------------------------------------------
+    # Windows draws odd-sized cursor bitmaps with a stray line at the edge.
+    ("flutter/lib/native/custom_cursor.dart",
+     """      final width = isLinux && cache.rasterWidth < cache.rasterHeight
+          ? cache.rasterHeight
+          : cache.rasterWidth;
+      final height = isLinux ? width : cache.rasterHeight;
+""",
+     """      // ApnaDesk: Windows gets a standard square size (32, 48, 64...) too.
+      final width = isWindows
+          ? _windowsCursorSize(cache.rasterWidth, cache.rasterHeight)
+          : isLinux && cache.rasterWidth < cache.rasterHeight
+              ? cache.rasterHeight
+              : cache.rasterWidth;
+      final height = isLinux || isWindows ? width : cache.rasterHeight;
+""",
+     1, "Pointer: standard size"),
+    ("flutter/lib/native/custom_cursor.dart",
+     "                    : _padCursor(data, width)\n",
+     """                    : isWindows
+                        ? _padBgra(
+                            data, cache.rasterWidth, cache.rasterHeight, width)
+                        : _padCursor(data, width)
+""",
+     1, "Pointer: transparent border"),
+    ("flutter/lib/native/custom_cursor.dart",
+     "Uint8List _padCursor(Uint8List data, int size) {\n",
+     """int _windowsCursorSize(int width, int height) {
+  final side = width > height ? width : height;
+  for (final size in const [32, 48, 64, 96, 128, 256]) {
+    if (side < size) return size;
+  }
+  return side + 1;
+}
+
+/// Puts the picture in the top left corner of a clear square. The hot spot
+/// does not move. `data` is raw BGRA, as CursorData makes it on Windows.
+Uint8List _padBgra(Uint8List data, int width, int height, int size) {
+  final out = Uint8List(size * size * 4);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      final from = (y * width + x) * 4, to = (y * size + x) * 4;
+      // A fully clear pixel must be black, or Windows inverts what is below.
+      if (data[from + 3] == 0) continue;
+      out.setRange(to, to + 4, data, from);
+    }
+  }
+  return out;
+}
+
+Uint8List _padCursor(Uint8List data, int size) {
+""",
+     1, "Pointer: padding"),
+    ("flutter/lib/native/custom_cursor.dart",
+     "import 'package:flutter_hbb/common.dart' show isLinux;",
+     "import 'package:flutter_hbb/common.dart' show isLinux, isWindows;",
+     1, "Pointer: import"),
+    ("flutter/lib/models/model.dart",
+     """      if (isWindows) {
+        data = img2
+            .copyResize(""",
+     """      if (isWindows && scale < 1.0 && !image.hasPalette) {
+        // Clear pixels must not leave a dark edge.
+        data = _resizeWithAlpha(targetWidth, targetHeight)
+            .getBytes(order: img2.ChannelOrder.bgra);
+      } else if (isWindows) {
+        data = img2
+            .copyResize(""",
+     1, "Pointer: clean edges when made smaller"),
     ("src/ipc.rs",
      """                    value = crate::audio_service::get_voice_call_input_device();
                 } else if name == "unlock-pin" {""",
@@ -442,7 +764,7 @@ PATCHES = [
      1, "Client window: never ignore the client's own click"),
     ("flutter/lib/desktop/pages/server_page.dart",
      "import 'package:flutter/material.dart';\n",
-     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_record.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
      1, "Client window: import"),
     ("flutter/lib/desktop/pages/server_page.dart",
      "          offstage: !showElevation || !showAccept,",
@@ -526,42 +848,73 @@ PATCHES = [
      1, "Window title"),
     ("flutter/lib/desktop/widgets/tabbar_widget.dart",
      '                              "RustDesk",',
-     '                              "ApnaDesk",',
-     1, "Tab bar title"),
+     f'                              "ApnaDesk v{VERSION}",',
+     1, "Tab bar title with version"),
     ("src/lang/en.rs",
      '("desk_tip", "Your desktop can be accessed with this ID and password."),',
      '("desk_tip", "Give this ID to your technician. Nobody can connect until you click Accept."),',
      1, "ID text without password"),
     ("flutter/lib/desktop/pages/desktop_home_page.dart",
-     "      if (!isOutgoingOnly) buildPasswordBoard(context),",
-     "      // ApnaDesk: no password, ID + Accept only.",
-     1, "No password board"),
-    ("flutter/lib/desktop/pages/desktop_home_page.dart",
      "      } else if (bind.mainIsInstalledLowerVersion()) {",
      "      } else if (false && bind.mainIsInstalledLowerVersion()) {",
      1, "No upgrade card"),
     ("flutter/lib/desktop/pages/desktop_home_page.dart",
-     "      if (!isOutgoingOnly) buildIDBoard(context),",
-     f"""      if (!isOutgoingOnly) buildIDBoard(context),
-      Padding(
-        padding: EdgeInsets.only(top: 8),
-        child: Column(children: [
-          Text('ApnaDesk v{VERSION}',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
-          SizedBox(height: 8),
-          ElevatedButton.icon(
-            onPressed: () => DesktopTabPage.onAddSetting(),
-            icon: Icon(Icons.settings, size: 18),
-            label: Text('Settings'),
-          ),
-          const LiveClassButton(),
-        ]),
-      ),""",
-     1, "Version, Settings and Live Class buttons"),
+     """                SingleChildScrollView(
+                  controller: _leftPaneScrollController,
+                  child: Column(
+                    key: _childKey,
+                    children: children,
+                  ),
+                ),
+                Expanded(child: Container())
+""",
+     """                Expanded(
+                  child: SingleChildScrollView(
+                    controller: _leftPaneScrollController,
+                    child: Column(
+                      key: _childKey,
+                      children: children,
+                    ),
+                  ),
+                ),
+""",
+     1, "Sidebar: scrolls in a small window"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "        width: isIncomingOnly ? 280.0 : 200.0,",
+     "        width: isIncomingOnly ? 280.0 : 220.0,",
+     1, "Sidebar: width"),
     ("flutter/lib/desktop/pages/desktop_home_page.dart",
      "import 'package:flutter/material.dart';\n",
-     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_live_class.dart';\n",
-     1, "Live Class button: import"),
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_sidebar.dart';\n",
+     1, "Sidebar: import"),
+    ("flutter/lib/consts.dart",
+     "const Size kConnectionManagerWindowSizeClosedChat = Size(300, 490);\n"
+     "const Size kConnectionManagerWindowSizeOpenChat = Size(700, 490);",
+     "const Size kConnectionManagerWindowSizeClosedChat = Size(300, 560);\n"
+     "const Size kConnectionManagerWindowSizeOpenChat = Size(700, 560);",
+     1, "Client window: room for calls and recording"),
+    # ---- About -------------------------------------------------------------------
+    ("flutter/lib/desktop/pages/desktop_setting_page.dart",
+     "        child: _Card(title: translate('About RustDesk'), children: [",
+     "        child: _Card(title: 'About ApnaDesk', children: [",
+     1, "About: title"),
+    ("flutter/lib/desktop/pages/desktop_setting_page.dart",
+     """              SelectionArea(
+                  child: Text('${translate('Version')}: $version')
+                      .marginSymmetric(vertical: 4.0)),
+""",
+     """              SelectionArea(
+                  child: Text('Version: ${apnaVersion()}')
+                      .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('RustDesk engine: $version')
+                      .marginSymmetric(vertical: 4.0)),
+""",
+     1, "About: our version"),
+    ("flutter/lib/desktop/pages/desktop_setting_page.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_sidebar.dart';\n",
+     1, "About: import"),
 ]
 
 # (file, first line, first line AFTER the part, new text, label)
@@ -569,13 +922,33 @@ REGIONS = [
     ("flutter/lib/desktop/pages/server_page.dart",
      "        Offstage(\n          offstage: !client.inVoiceCall,",
      "        Offstage(\n          offstage: !client.fromSwitch,",
-     "        CmVoiceCallBar(client: client),\n",
-     "Client window: Answer, Mute, Devices, End call"),
+     "        CmVoiceCallBar(client: client),\n"
+     "        if (client.type_() == ClientType.remote) const CmRecordBar(),\n",
+     "Client window: Answer, Mute, Devices, End call, Record"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "      if (bind.isCustomClient())\n        Align(",
+     "      FutureBuilder<Widget>(\n",
+     "      const ApnaSidebar(),\n",
+     "Sidebar: ID, version, Live Class, Settings"),
+    # RustDesk's name, copyright and licence stay in About.
+    ("flutter/lib/desktop/pages/desktop_setting_page.dart",
+     "              InkWell(\n                  onTap: () {\n"
+     "                    launchUrlString('https://rustdesk.com/privacy.html');",
+     "              Container(\n                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),",
+     "              const ApnaCredits(),\n",
+     "About: credits, licence and source code"),
 ]
 
 COPIES = [
     ("src/apnadesk_guard.rs", "src/server/apnadesk_guard.rs"),
     ("src/apnadesk_voice.rs", "src/apnadesk_voice.rs"),
+    ("src/apnadesk_echo.rs", "src/apnadesk_echo.rs"),
+    ("src/apnadesk_record.rs", "src/apnadesk_record.rs"),
+    ("src/apnadesk_record_state.rs", "libs/scrap/src/common/apnadesk_record_state.rs"),
+    ("aec3", "libs/apnadesk_aec3"),
+    ("VERSION", "src/apnadesk_version.txt"),
+    ("dart/apnadesk_record.dart", "flutter/lib/desktop/widgets/apnadesk_record.dart"),
+    ("dart/apnadesk_sidebar.dart", "flutter/lib/desktop/widgets/apnadesk_sidebar.dart"),
     ("src/live_class.rs", "src/live_class.rs"),
     ("src/apnadesk_tunnel.rs", f"{HBB}/apnadesk_tunnel.rs"),
     ("dart/apnadesk_voice.dart", "flutter/lib/desktop/widgets/apnadesk_voice.dart"),
@@ -617,11 +990,18 @@ def main():
         text = text[:text.index(start)] + new + text[text.index(end):]
         path.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
         print(f"PATCHED {rel}: {label}")
+    # aec3 ships as a zip in the repo (109 files); unpack before copying.
+    if not (ASSETS / "aec3").exists() and (ASSETS / "aec3.zip").exists():
+        with zipfile.ZipFile(ASSETS / "aec3.zip") as z:
+            z.extractall(ASSETS)
     for src, dst in COPIES:
         source, target = ASSETS / src, ROOT / dst
         if not source.exists() or not target.parent.exists():
             sys.exit(f"COPY FAILED: {src} -> {dst}")
-        shutil.copyfile(source, target)
+        if source.is_dir():
+            shutil.copytree(source, target, dirs_exist_ok=True)
+        else:
+            shutil.copyfile(source, target)
         print(f"COPIED {src} -> {dst}")
     # Public certificate from class-server/setup.sh. Without it the app builds
     # normally and the Live Class button stays hidden.

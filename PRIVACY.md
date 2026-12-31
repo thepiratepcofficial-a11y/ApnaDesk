@@ -8,6 +8,8 @@ ApnaDesk has no accounts, no adverts and no usage tracking.
 
 **Live Class:** screen, camera and voice pass through our class server so that it can send them to the class. They are encrypted on the way to and from the server. The server does not record or store them. The host sees each student's name and ApnaDesk ID. Students see names only, and only the host sees student cameras.
 
-**On your PC:** settings and log files stay on your PC. Uninstall ApnaDesk to stop using the service.
+If the class window has a problem, it sends a short error text with your ApnaDesk ID to the class server's log, so that it can be fixed. That log is limited in size and old lines are deleted.
+
+**On your PC:** settings, log files and recordings stay on your PC. A recording starts only when someone presses Record. The person you allow to see your screen can record what they see. Uninstall ApnaDesk to stop using the service.
 
 Questions: open an issue in this repository.
