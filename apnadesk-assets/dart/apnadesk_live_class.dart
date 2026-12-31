@@ -4,11 +4,10 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
-class LiveClassButton extends StatelessWidget {
-  const LiveClassButton({Key? key}) : super(key: key);
+class LiveClassSection extends StatelessWidget {
+  const LiveClassSection({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -16,18 +15,39 @@ class LiveClassButton extends StatelessWidget {
     if (bind.mainGetCommonSync(key: 'apnadesk-class-ready') != 'Y') {
       return const Offstage();
     }
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: ElevatedButton.icon(
-        onPressed: () => _showLiveClass(context),
-        icon: const Icon(Icons.school, size: 18),
-        label: const Text('Live Class'),
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 18),
+        const Divider(height: 1),
+        const SizedBox(height: 14),
+        const Text('Live Class',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 2),
+        Text('Teach with your screen and voice. It gives no control of any PC.',
+            style: TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                color: Theme.of(context)
+                    .textTheme
+                    .bodyMedium
+                    ?.color
+                    ?.withOpacity(0.7))),
+        const SizedBox(height: 10),
+        ElevatedButton(
+            onPressed: () => _open(['host']),
+            child: const Text('Start a class')),
+        const SizedBox(height: 6),
+        OutlinedButton(
+            onPressed: () => _showJoin(context),
+            child: const Text('Join a class')),
+      ],
     );
   }
 }
 
 Future<void> _open(List<String> args) async {
+  showToast('Opening Live Class...');
   try {
     await Process.start(Platform.resolvedExecutable, ['--live-class', ...args],
         mode: ProcessStartMode.detached);
@@ -36,9 +56,8 @@ Future<void> _open(List<String> args) async {
   }
 }
 
-Future<void> _showLiveClass(BuildContext context) async {
+Future<void> _showJoin(BuildContext context) async {
   final host = TextEditingController();
-  final myId = formatID(gFFI.serverModel.serverId.text.replaceAll(' ', ''));
   await showDialog<void>(
     context: context,
     builder: (context) {
@@ -50,46 +69,23 @@ Future<void> _showLiveClass(BuildContext context) async {
       }
 
       return AlertDialog(
-        title: const Text('Live Class'),
+        title: const Text('Join a class'),
         content: SizedBox(
-          width: 360,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Join a class',
-                  style: TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(height: 8),
-              TextField(
-                controller: host,
-                autofocus: true,
-                maxLength: 24,
-                onSubmitted: (_) => join(),
-                decoration: const InputDecoration(
-                    labelText: "Host's ApnaDesk ID", counterText: ''),
-              ),
-              const SizedBox(height: 10),
-              ElevatedButton(onPressed: join, child: const Text('Join')),
-              const Divider(height: 36),
-              const Text('Start a class',
-                  style: TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(height: 8),
-              Text('Students join with your ID: $myId'),
-              const SizedBox(height: 10),
-              ElevatedButton(
-                onPressed: () {
-                  Navigator.of(context).pop();
-                  _open(['host']);
-                },
-                child: const Text('Start as host'),
-              ),
-            ],
+          width: 320,
+          child: TextField(
+            controller: host,
+            autofocus: true,
+            maxLength: 24,
+            onSubmitted: (_) => join(),
+            decoration: const InputDecoration(
+                labelText: "Teacher's ApnaDesk ID", counterText: ''),
           ),
         ),
         actions: [
           TextButton(
               onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Close')),
+              child: const Text('Cancel')),
+          ElevatedButton(onPressed: join, child: const Text('Join')),
         ],
       );
     },
