@@ -1,8 +1,10 @@
 //! ApnaDesk: remembers what the screen recorder is doing, so the windows can
-//! show a timer, "Saved to ...", or the reason why nothing was saved.
+//! show a timer, "Saved to ...", or the reason why nothing was saved. It also
+//! hands the sound to every file that is being written.
+use super::apnadesk_mkv::Mkv;
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,9 +16,11 @@ struct State {
     results: usize,
     saved: String,
     error: String,
+    note: String,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static FILES: Mutex<Vec<Arc<Mutex<Mkv>>>> = Mutex::new(Vec::new());
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -28,6 +32,7 @@ pub fn armed() {
     with(|s| {
         s.armed = Some(Instant::now());
         s.error.clear();
+        s.note.clear();
     });
 }
 
@@ -49,7 +54,7 @@ pub fn started(path: &str) {
     });
 }
 
-pub fn finished(path: &str, kept: bool) {
+pub fn finished(path: &str, kept: bool, heard: bool) {
     with(|s| {
         let long = s
             .active
@@ -59,6 +64,12 @@ pub fn finished(path: &str, kept: bool) {
         if kept {
             s.saved = path.to_owned();
             s.error.clear();
+            s.note = if heard {
+                ""
+            } else {
+                "It has no sound, because nothing was heard. Voices are recorded during a voice call."
+            }
+            .into();
         } else {
             s.saved.clear();
             s.error = if long {
@@ -85,7 +96,42 @@ pub fn is_active(path: &str) -> bool {
     with(|s| s.active.contains_key(path))
 }
 
-/// Five lines: idle|waiting|recording, seconds, results, saved path, error.
+/// Is a recording waiting or running?
+pub fn is_busy() -> bool {
+    with(|s| s.armed.is_some() || !s.active.is_empty())
+}
+
+/// How long a recording has been waiting for its first picture.
+pub fn waiting_secs() -> u64 {
+    with(|s| match s.armed {
+        Some(t) if s.active.is_empty() => t.elapsed().as_secs(),
+        _ => 0,
+    })
+}
+
+pub fn add_file(file: &Arc<Mutex<Mkv>>) {
+    if let Ok(mut all) = FILES.lock() {
+        all.push(file.clone());
+    }
+}
+
+pub fn remove_file(file: &Arc<Mutex<Mkv>>) {
+    if let Ok(mut all) = FILES.lock() {
+        all.retain(|f| !Arc::ptr_eq(f, file));
+    }
+}
+
+/// 20 ms of sound as one Opus packet, for every running recording.
+pub fn sound(packet: &[u8], at: Instant, heard: bool) {
+    let files = FILES.lock().map(|f| f.clone()).unwrap_or_default();
+    for f in files {
+        if let Ok(mut f) = f.lock() {
+            f.audio(packet, at, heard);
+        }
+    }
+}
+
+/// Six lines: idle|waiting|recording, seconds, results, saved path, error, note.
 pub fn status() -> String {
     with(|s| {
         let running = s.active.values().map(|t| t.elapsed().as_secs()).max();
@@ -94,7 +140,10 @@ pub fn status() -> String {
             (None, Some(t)) => ("waiting", t.elapsed().as_secs()),
             _ => ("idle", 0),
         };
-        format!("{state}\n{secs}\n{}\n{}\n{}", s.results, s.saved, s.error)
+        format!(
+            "{state}\n{secs}\n{}\n{}\n{}\n{}",
+            s.results, s.saved, s.error, s.note
+        )
     })
 }
 
@@ -109,13 +158,13 @@ mod tests {
         started("a.webm");
         assert!(is_active("a.webm"));
         assert!(status().starts_with("recording\n"));
-        finished("a.webm", true);
-        assert_eq!(status(), "idle\n0\n1\na.webm\n");
+        finished("a.webm", true, true);
+        assert_eq!(status(), "idle\n0\n1\na.webm\n\n");
         armed();
         disarmed();
         assert!(status().starts_with("idle\n0\n2\n\nNothing"));
         started("b.webm");
-        finished("b.webm", false);
+        finished("b.webm", false, false);
         assert!(status().contains("shorter than one second"));
     }
 }

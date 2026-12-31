@@ -8,8 +8,12 @@ use hbb_common::{
     base64::{engine::general_purpose::STANDARD, Engine as _},
     config::{Config, RENDEZVOUS_SERVERS},
     log,
-    sodiumoxide::crypto::sign,
-    tokio::{self, net::TcpListener},
+    sodiumoxide::{self, crypto::sign},
+    tokio::{
+        self,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    },
     ResultType,
 };
 use std::path::PathBuf;
@@ -72,19 +76,114 @@ async fn start(host: bool, host_id: &str) -> ResultType<()> {
         Ok(l) => l,
         Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
     };
+    let port = listener.local_addr()?.port();
+    let (control_port, control_key) = start_control(port).await;
     let url = format!(
-        "http://127.0.0.1:{}/#role={}&id={}&pk={}&sig={}&nonce={}&host={}&app={}",
-        listener.local_addr()?.port(),
+        "http://127.0.0.1:{}/#role={}&id={}&pk={}&sig={}&nonce={}&host={}&app={}&ctl={}&ck={}",
+        port,
         if host { "host" } else { "student" },
         escape(id),
         escape(pk),
         escape(sig),
         nonce,
         escape(host_id),
-        escape(crate::apnadesk_voice::APP_VERSION.trim())
+        escape(crate::apnadesk_voice::APP_VERSION.trim()),
+        control_port,
+        control_key
     );
     open_window(&url)?;
     tunnel.serve(listener).await
+}
+
+/// The class window cannot move other windows, so it asks this small local
+/// service: "hide" while the screen is shared, "show" afterwards, and "flash"
+/// when a student waits. Only the class page with the key can use it.
+async fn start_control(page_port: u16) -> (u16, String) {
+    let key: String = sodiumoxide::randombytes::randombytes(16)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)).await else {
+        return (0, key);
+    };
+    let port = listener.local_addr().map_or(0, |a| a.port());
+    let expected = key.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let expected = expected.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut len = 0;
+                let read = async {
+                    while len < buf.len() && !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf[len..]).await {
+                            Ok(n) if n > 0 => len += n,
+                            _ => break,
+                        }
+                    }
+                };
+                if tokio::time::timeout(std::time::Duration::from_secs(5), read)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..len]).into_owned();
+                let origin = page_origin(&head, page_port);
+                let action = origin.as_ref().and_then(|_| control_action(&head, &expected));
+                let status = match action {
+                    Some(action) => {
+                        #[cfg(windows)]
+                        crate::apnadesk_windows::act(action);
+                        "204 No Content"
+                    }
+                    None => "403 Forbidden",
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    origin.unwrap_or_else(|| "null".into())
+                );
+                stream.write_all(answer.as_bytes()).await.ok();
+                stream.shutdown().await.ok();
+            });
+        }
+    });
+    (port, key)
+}
+
+/// The Origin header, if it is our own class page: 127.0.0.1 or r1.localhost,
+/// r2.localhost... on the page's port.
+fn page_origin(head: &str, port: u16) -> Option<String> {
+    let origin = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("origin"))?
+        .1
+        .trim();
+    let host = origin
+        .strip_prefix("http://")?
+        .strip_suffix(&format!(":{port}"))?;
+    let ours = host == "127.0.0.1"
+        || host
+            .strip_prefix('r')
+            .and_then(|h| h.strip_suffix(".localhost"))
+            .map_or(false, |n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    ours.then(|| origin.to_owned())
+}
+
+fn control_action(head: &str, key: &str) -> Option<&'static str> {
+    let path = head.strip_prefix("POST /")?.split(' ').next()?;
+    let (action, given) = path.split_once('/')?;
+    if given != key {
+        return None;
+    }
+    match action {
+        "hide" => Some("hide"),
+        "show" => Some("show"),
+        "flash" => Some("flash"),
+        _ => None,
+    }
 }
 
 fn escape(s: &str) -> String {
@@ -131,7 +230,40 @@ fn open_window(url: &str) -> ResultType<()> {
             "--disable-sync",
             "--autoplay-policy=no-user-gesture-required",
             "--window-size=1180,760",
+            // The class goes on while its window is minimised.
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
         ])
         .spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_page_with_the_key_controls_windows() {
+        let head = |origin: &str, path: &str| {
+            format!("POST /{path} HTTP/1.1\r\nHost: 127.0.0.1:5\r\nOrigin: {origin}\r\n\r\n")
+        };
+        for good in ["http://127.0.0.1:38471", "http://r1.localhost:38471"] {
+            assert_eq!(page_origin(&head(good, "hide/k"), 38471).as_deref(), Some(good));
+        }
+        for bad in [
+            "https://evil.example",
+            "http://127.0.0.1:80",
+            "http://r1.localhost.evil.example:38471",
+            "http://rx.localhost:38471",
+            "http://r.localhost:38471",
+            "null",
+        ] {
+            assert_eq!(page_origin(&head(bad, "hide/k"), 38471), None, "{bad}");
+        }
+        assert_eq!(control_action(&head("x", "hide/k"), "k"), Some("hide"));
+        assert_eq!(control_action(&head("x", "hide/z"), "k"), None);
+        assert_eq!(control_action(&head("x", "delete/k"), "k"), None);
+        assert_eq!(control_action("GET /hide/k HTTP/1.1\r\n\r\n", "k"), None);
+    }
 }

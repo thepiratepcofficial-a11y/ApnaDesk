@@ -39,7 +39,7 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// Handle for one speaker stream. Sound is copied only during a voice call.
-pub struct FarStream(usize);
+pub struct FarStream(usize, crate::apnadesk_record_audio::Tap);
 
 impl FarStream {
     pub fn new(rate: u32, channels: u16) -> Self {
@@ -52,10 +52,11 @@ impl FarStream {
                 samples: VecDeque::with_capacity(rate as usize * KEEP_MS / 1000 + 1),
             });
         }
-        Self(id)
+        Self(id, crate::apnadesk_record_audio::Tap::new(rate, channels))
     }
 
-    pub fn played(&self, samples: impl ExactSizeIterator<Item = f32>) {
+    pub fn played(&self, samples: impl ExactSizeIterator<Item = f32> + Clone) {
+        self.1.add(samples.clone());
         if !WANTED.load(Ordering::Relaxed) {
             return;
         }

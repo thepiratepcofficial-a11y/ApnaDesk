@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+const GIVE_UP_SECS: u64 = 12;
 static WANTED: AtomicBool = AtomicBool::new(false);
 
 pub fn wanted() -> bool {
@@ -33,13 +34,36 @@ pub fn set(on: bool) {
     }
 }
 
+/// People who can see this PC's screen now.
+fn sessions() -> usize {
+    crate::server::AUTHED_CONNS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.conn_type == crate::server::AuthConnType::Remote)
+        .count()
+}
+
+/// Ends a recording that cannot go on, so the button never hangs in "starting".
+fn settle() {
+    if !wanted() {
+        return;
+    }
+    if !apnadesk_state::is_busy() {
+        set(false); // the file could not be made; the reason is in the status
+    } else if apnadesk_state::waiting_secs() > GIVE_UP_SECS {
+        log::error!("Recording: no picture in {GIVE_UP_SECS} s");
+        set(false);
+    }
+}
+
 fn service_folder() -> Option<PathBuf> {
     crate::platform::is_root().then(|| PathBuf::from(crate::ui_interface::video_save_directory(true)))
 }
 
 fn is_ours(name: &str) -> bool {
     name.starts_with("incoming_")
-        && (name.ends_with(".webm") || name.ends_with(".mp4"))
+        && [".webm", ".mkv", ".mp4"].iter().any(|e| name.ends_with(e))
         && !name.contains(['/', '\\', ':'])
         && !name.contains("..")
 }
@@ -89,7 +113,6 @@ pub fn command(cmd: &str) -> bool {
 }
 
 /// In the user's own window: fetch finished files into Videos\ApnaDesk.
-/// Returns the new paths, one per line.
 fn collect() -> String {
     static BUSY: Mutex<()> = Mutex::new(());
     let Ok(_busy) = BUSY.try_lock() else {
@@ -99,6 +122,7 @@ fn collect() -> String {
         .ok()
         .flatten()
         .unwrap_or_default();
+    // The new path of each copied file, or "!" and the reason why it was not copied.
     let mut saved = Vec::new();
     for from in files.lines().filter(|l| !l.is_empty()) {
         match copy(Path::new(from)) {
@@ -107,7 +131,12 @@ fn collect() -> String {
                     .ok();
                 saved.push(to);
             }
-            Err(e) => log::error!("Could not save the recording {from}: {e}"),
+            Err(e) => {
+                log::error!("Could not save the recording {from}: {e}");
+                saved.push(format!(
+                    "!The recording could not be copied to your Videos folder ({e}). It is still here: {from}"
+                ));
+            }
         }
     }
     saved.join("\n")
@@ -121,7 +150,7 @@ fn copy(from: &Path) -> std::io::Result<(String, String)> {
     let dir = PathBuf::from(crate::ui_interface::video_save_directory(false));
     std::fs::create_dir_all(&dir)?;
     let to = dir.join(&name);
-    let part = dir.join(format!("{name}.part"));
+    let part = dir.join(format!("{name}.{}.part", std::process::id()));
     std::fs::copy(from, &part)?;
     std::fs::rename(&part, &to)?;
     Ok((to.to_string_lossy().into_owned(), name))
@@ -129,7 +158,20 @@ fn copy(from: &Path) -> std::io::Result<(String, String)> {
 
 pub fn status(key: &str) -> Option<String> {
     match key {
-        "apnadesk-recording" => Some(apnadesk_state::status()),
+        "apnadesk-recording" => {
+            settle();
+            Some(apnadesk_state::status())
+        }
+        // So the person being helped always knows that the other side records.
+        "apnadesk-peer-records" => Some(
+            if crate::server::video_service::VIDEO_QOS.lock().unwrap().record() {
+                "Y"
+            } else {
+                "N"
+            }
+            .into(),
+        ),
+        "apnadesk-sessions" => Some(sessions().to_string()),
         "apnadesk-record-files" => Some(finished_files()),
         "apnadesk-record-collect" => Some(collect()),
         _ => None,
