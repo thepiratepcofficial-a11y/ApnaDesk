@@ -5,8 +5,8 @@ Two free ways to get an ApnaDesk that Smart App Control accepts. They do not exc
 | | A. Microsoft Store | B. SignPath Foundation |
 |---|---|---|
 | Who signs | Microsoft | SignPath Foundation |
-| What people get | ApnaDesk from the Store page | `ApnaDesk-Setup.exe` |
-| Main hurdle | Store review | The project needs public reputation first |
+| What people get | ApnaDesk from the Store page | `ApnaDesk-Setup-v….exe` |
+| Status on 31 Dec 2026 | Private submission in certification (product 9NM0VB8PNBBL) | Declined: new project, too little reputation |
 | ApnaDesk service | Not included | Included |
 
 ## A. Microsoft Store
@@ -17,7 +17,7 @@ Two free ways to get an ApnaDesk that Smart App Control accepts. They do not exc
    - `STORE_IDENTITY_NAME`: Package/Identity/Name
    - `STORE_PUBLISHER`: Package/Identity/Publisher (starts with `CN=`)
    - `STORE_PUBLISHER_NAME`: Package/Properties/PublisherDisplayName
-4. Run **ApnaDesk Windows**. Download the artifact **ApnaDesk-Store-Package** and upload `ApnaDesk.msix` in the submission.
+4. Run **ApnaDesk Windows**. Download the artifact **ApnaDesk-Store-Package-v…** (without NoTeam) and upload `ApnaDesk.msix` in the submission.
 5. Fill in the submission:
    - **Visibility: Private audience**, with the owner's Microsoft account, for the first test. Choose this in the first submission; it is not offered after a public one.
    - **Price:** Free. **Category:** Utilities & tools.
@@ -29,11 +29,13 @@ Two free ways to get an ApnaDesk that Smart App Control accepts. They do not exc
 6. Test from the Store on a PC with Smart App Control on. Then make a public submission.
 7. Set the variable `STORE_URL` to the public page (`https://apps.microsoft.com/detail/...`). From then on, `ApnaDesk-Setup.exe` names that page when Windows blocks it.
 
-For the Store, version 0.1.5 becomes 1.1.5.0, because the Store does not accept a version that starts with 0.
+For the Store, version 0.1.7 becomes 1.1.7.0, because the Store does not accept a version that starts with 0.
 
-**Limits of the Store edition.** It has no Windows service: the technician cannot see or click Windows permission (UAC) prompts or the lock screen, and ApnaDesk does not start with Windows. The client clicks those prompts. Do not install both editions on one PC.
+**Limits of the Store edition.** It has no Windows service: the technician cannot see or click Windows permission (UAC) prompts or the lock screen, and ApnaDesk does not start with Windows. The client clicks those prompts. Saved access is not available either: without the service there is no safe place for the list. The app says so. Do not install both editions on one PC.
 
 ## B. SignPath Foundation
+
+Declined on 31 December 2026. Apply again when strangers can see that people use ApnaDesk: downloads, issues, articles or videos by others. The text below is ready for that.
 
 ### Before applying
 
@@ -51,7 +53,7 @@ For the Store, version 0.1.5 becomes 1.1.5.0, because the Store does not accept 
 - **Privacy policy URL:** https://github.com/thepiratepcofficial-a11y/ApnaDesk/blob/master/PRIVACY.md
 - **Licence:** AGPL-3.0
 - **Tagline:** Free remote support by ID and live classes for Windows
-- **Description:** "ApnaDesk is a free remote support app for Windows 10 and 11. The person being helped clicks Accept for every session; there is no password and no unattended access. It also has Live Class, where a teacher shares a screen with students without any control of their PCs. ApnaDesk is a modified version of RustDesk. All changes are public: apply-patches.py and apnadesk-assets/ are applied to the RustDesk source by GitHub Actions, which also builds the installer."
+- **Description:** "ApnaDesk is a free remote support app for Windows 10 and 11. The person being helped clicks Accept for each session; there is no password. They can choose to save up to 2 technicians, who then connect without a new Accept for 30 days. Only the person at the PC can switch this on, it is checked with the technician's key, each session is shown and logged, and one click removes it. It also has Live Class, where a teacher shares a screen with students without any control of their PCs. ApnaDesk is a modified version of RustDesk. All changes are public: apply-patches.py and apnadesk-assets/ are applied to the RustDesk source by GitHub Actions, which also builds the installer."
 - **Reputation:** real links and numbers only.
 - **Build system:** GitHub Actions, GitHub-hosted runners
 - **Name and email:** the owner's own.

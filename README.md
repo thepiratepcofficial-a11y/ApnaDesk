@@ -2,7 +2,8 @@
 
 Free, open-source remote support and live classes for Windows 10 and 11 (64-bit).
 
-- **Remote support by ID.** The person being helped clicks Accept for every session. There is no password.
+- **Remote support by ID.** The person being helped clicks Accept for each session. There is no password.
+- **Saved access, only if you want it.** The person being helped can tick "Always allow this technician" for up to 2 people they trust. It ends after 30 days unless they renew it, and they can remove it with one click. See [Stay safe](#stay-safe).
 - **Voice call and chat** during a session, with echo cancellation for people without a headset.
 - **Recording.** Both people can record the session with both voices. Files go to `Videos\ApnaDesk` (.webm or .mkv). The person being helped sees when the other side records.
 - **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute or remove anyone. A class never gives control of a PC.
@@ -10,11 +11,25 @@ Free, open-source remote support and live classes for Windows 10 and 11 (64-bit)
 
 ## Download
 
-Get `ApnaDesk-Setup.exe` from [Releases](https://github.com/thepiratepcofficial-a11y/ApnaDesk/releases). Each release lists its SHA-256. See also the [code signing policy](#code-signing-policy).
+From [Releases](https://github.com/thepiratepcofficial-a11y/ApnaDesk/releases), get one of these (the name contains the version):
+
+- `ApnaDesk-Setup-v….exe`: remote support and Live Class
+- `ApnaDesk-Setup-v…-NoTeam.exe`: remote support only
+
+Both work with each other. Each release lists the SHA-256 of its files. See also the [code signing policy](#code-signing-policy).
 
 ## Stay safe
 
 Accept a session only from someone you know and are expecting. Never accept because a stranger phoned you. Press Disconnect at any time to end a session.
+
+**Saved access** lets a technician open your PC without asking, also when you are away. Never save someone who phoned or messaged you first. How it is limited:
+
+- Only the person at the PC can switch it on, from the session window. The technician's clicks do not reach ApnaDesk's own windows.
+- ApnaDesk checks a secret key of the technician's own PC, not the ID, so nobody can use it by copying an ID.
+- You see a notice and the session window each time, and every connection is in the log under **Saved access**.
+- It covers the screen and the permissions you left on. Terminal, camera and port forwarding always ask.
+- A person who may use your mouse and keyboard can do what you can do on your PC. No setting changes that, so choose carefully.
+- It is not available in the Microsoft Store edition.
 
 ## Based on RustDesk
 
@@ -38,7 +53,7 @@ Windows Settings > Apps > Installed apps > ApnaDesk > Uninstall. This also remov
 
 **Status: releases are not signed yet.** Windows 11 Smart App Control may block them. If that happens, please keep Smart App Control on and do not install this release on that PC.
 
-We plan to apply to SignPath Foundation. If the project is accepted, this applies to every signed release: Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+SignPath Foundation declined our first application because the project is still new. We will apply again later. If the project is accepted, this applies to every signed release: Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
 - **Committers and reviewers:** [thepiratepcofficial-a11y](https://github.com/thepiratepcofficial-a11y). Every change from anyone else is reviewed before it is merged.
 - **Approver:** [thepiratepcofficial-a11y](https://github.com/thepiratepcofficial-a11y). Every signing request is approved by hand.

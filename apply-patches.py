@@ -104,7 +104,8 @@ PATCHES = [
     } else {
         ApproveMode::Both
     }''',
-     '''    // ApnaDesk: attended only. The client clicks Accept for every session.
+     '''    // ApnaDesk: no password, ever. The client clicks Accept. The only exception is
+    // a technician the client saved, see src/apnadesk_trust.rs.
     ApproveMode::Click''',
      1, "Accept is the only approve mode"),
     # Our server has no web API, so make no API calls at all.
@@ -129,6 +130,10 @@ PATCHES = [
      "mod apnadesk_windows;\n"
      "#[cfg(windows)]\n"
      "mod apnadesk_cursor;\n"
+     "#[cfg(windows)]\n"
+     "mod apnadesk_trust;\n"
+     "#[cfg(windows)]\n"
+     "mod apnadesk_trust_store;\n"
      "#[cfg(windows)]\nmod live_class;\n"
      "mod kcp_stream;",
      1, "Register the voice and Live Class modules"),
@@ -522,6 +527,8 @@ struct WebmRecorder {
      """        self.closed = true;
         #[cfg(windows)]
         self.privacy_preparation.take();
+        #[cfg(windows)]
+        crate::apnadesk_trust::closed(self.inner.id());
         // Never carry the client's own recording over into the next session.
         #[cfg(windows)]
         {
@@ -951,7 +958,7 @@ Uint8List _padCursor(Uint8List data, int size) {
      1, "Client window: never ignore the client's own click"),
     ("flutter/lib/desktop/pages/server_page.dart",
      "import 'package:flutter/material.dart';\n",
-     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_record.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_access.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_record.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
      1, "Client window: import"),
     ("flutter/lib/desktop/pages/server_page.dart",
      "          offstage: !showElevation || !showAccept,",
@@ -1163,6 +1170,261 @@ pub fn is_store_app() -> bool {
      "import 'package:flutter/material.dart';\n",
      "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_sidebar.dart';\n",
      1, "About: import"),
+    # ---- saved access ("Always allow this technician") ------------------------
+    # The rules are in apnadesk-assets/src/apnadesk_trust*.rs. Old versions ignore
+    # the new fields, so with an old version on either side Accept is needed.
+    ("libs/base/protos/message.proto",
+     """  string salt = 1;
+  string challenge = 2;
+}""",
+     """  string salt = 1;
+  string challenge = 2;
+  bytes apnadesk_nonce = 1001;
+}""",
+     1, "Saved access: a fresh number for each connection"),
+    ("libs/base/protos/message.proto",
+     "  bool trusted_device_v2_supported = 19;\n",
+     "  bool trusted_device_v2_supported = 19;\n"
+     "  bytes apnadesk_pk = 1001;\n"
+     "  bytes apnadesk_sig = 1002;\n",
+     1, "Saved access: the technician's proof"),
+    ("src/trusted_devices/client.rs",
+     """    requested: bool,
+    legacy: bool,
+}""",
+     """    requested: bool,
+    legacy: bool,
+    /// Key of the PC at the other end; only set after its identity was checked.
+    pub apnadesk_peer_key: Option<Vec<u8>>,
+}""",
+     1, "Saved access: whom we are connected to"),
+    ("src/trusted_devices/client.rs",
+     """        Ok(Self {
+            credentials: Some(credentials),
+            ..Default::default()
+        })""",
+     """        Ok(Self {
+            credentials: Some(credentials),
+            apnadesk_peer_key: Some(key.to_vec()),
+            ..Default::default()
+        })""",
+     1, "Saved access: remember the checked key"),
+    ("src/client.rs",
+     """    let msg_out = trust.login(msg_out).await?;
+    peer.send(&msg_out).await
+}""",
+     """    #[allow(unused_mut)]
+    let mut msg_out = trust.login(msg_out).await?;
+    #[cfg(windows)]
+    {
+        let nonce = lc.read().unwrap().hash.apnadesk_nonce.clone();
+        crate::apnadesk_trust::add_proof(&mut msg_out, &nonce, trust.apnadesk_peer_key.as_deref())
+            .await;
+    }
+    peer.send(&msg_out).await
+}""",
+     1, "Saved access: the technician's app proves its key"),
+    ("src/server/connection.rs",
+     """            challenge: Config::get_auto_password(6),
+            ..Default::default()
+        };""",
+     """            challenge: Config::get_auto_password(6),
+            #[cfg(windows)]
+            apnadesk_nonce: crate::apnadesk_trust::nonce(),
+            ..Default::default()
+        };""",
+     1, "Saved access: send the fresh number"),
+    ("src/server/connection.rs",
+     "    start_cm_ipc_para: Option<StartCmIpcPara>,\n",
+     """    start_cm_ipc_para: Option<StartCmIpcPara>,
+    /// The key that this technician proved, in hex, or empty.
+    apnadesk_key: String,
+    apnadesk_via_saved: bool,
+    /// The session window is running / a saved login waits for it.
+    apnadesk_window: bool,
+    apnadesk_waits: bool,
+""",
+     1, "Saved access: connection state"),
+    ("src/server/connection.rs",
+     "            auto_disconnect_timer: None,\n",
+     """            auto_disconnect_timer: None,
+            apnadesk_key: String::new(),
+            apnadesk_via_saved: false,
+            apnadesk_window: false,
+            apnadesk_waits: false,
+""",
+     1, "Saved access: connection state, start"),
+    ("src/server/connection.rs",
+     """            {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
+                    {
+                        return keep_alive;
+                    }
+                }
+                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if hbb_common::get_version_number""",
+     """            {
+                #[cfg(windows)]
+                {
+                    self.apnadesk_key = crate::apnadesk_trust::proven_key(
+                        &self.lr,
+                        &self.hash.apnadesk_nonce,
+                        self.stream.is_secured(),
+                    );
+                    if crate::apnadesk_trust::allow(&self.apnadesk_key, &self.lr).is_some() {
+                        self.apnadesk_waits = true;
+                        return self.apnadesk_saved_login().await;
+                    }
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
+                    {
+                        return keep_alive;
+                    }
+                }
+                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if hbb_common::get_version_number""",
+     1, "Saved access: skip Accept for a proven, saved key"),
+    ("src/server/connection.rs",
+     """    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn try_start_cm_ipc(&mut self) {""",
+     """    /// ApnaDesk: starts a session without Accept, but only once the session window
+    /// is running, so it is never hidden from the client. Returns like `on_message`.
+    #[cfg(windows)]
+    async fn apnadesk_saved_login(&mut self) -> bool {
+        if self.authorized || !self.apnadesk_waits || !self.apnadesk_window {
+            return true;
+        }
+        self.apnadesk_waits = false;
+        let (id, name) = (self.lr.my_id.clone(), self.lr.my_name.clone());
+        // Checked again: it may have been removed while the window started.
+        let Some(saved) = crate::apnadesk_trust::allow(&self.apnadesk_key, &self.lr) else {
+            self.try_start_cm(id, name, false);
+            self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
+                .await;
+            return true;
+        };
+        let permissions = [
+            (Permission::Keyboard, self.keyboard, saved.keyboard),
+            (Permission::Clipboard, self.clipboard, saved.clipboard),
+            (Permission::Audio, self.audio, saved.audio),
+            (Permission::File, self.file, saved.file),
+            (Permission::Restart, self.restart, saved.restart),
+            (Permission::Recording, self.recording, saved.recording),
+        ];
+        self.keyboard = saved.keyboard;
+        self.clipboard = saved.clipboard;
+        self.audio = saved.audio;
+        self.file = saved.file;
+        self.restart = saved.restart;
+        self.recording = saved.recording;
+        for (permission, before, on) in permissions {
+            if before != on {
+                self.send_permission(permission, on).await;
+            }
+        }
+        self.apnadesk_via_saved = true;
+        self.trusted_device = None;
+        self.require_2fa.take();
+        if !self.send_logon_response_and_keep_alive().await {
+            return false;
+        }
+        self.try_start_cm(id, name, self.authorized);
+        true
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn try_start_cm_ipc(&mut self) {""",
+     1, "Saved access: start the session when the window is there"),
+    ("src/server/connection.rs",
+     """    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    loop {""",
+     """    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    #[cfg(windows)]
+    tx_from_cm.send(Data::Config((crate::apnadesk_trust::WINDOW_READY.into(), None)))?;
+    loop {""",
+     1, "Saved access: the session window is there"),
+    ("src/server/connection.rs",
+     """                        ipc::Data::ChatMessage{text} => {
+                            let mut misc = Misc::new();""",
+     """                        #[cfg(windows)]
+                        ipc::Data::Config((name, None)) if name == crate::apnadesk_trust::WINDOW_READY => {
+                            conn.apnadesk_window = true;
+                            if !conn.apnadesk_saved_login().await {
+                                break;
+                            }
+                        }
+                        ipc::Data::ChatMessage{text} => {
+                            let mut misc = Misc::new();""",
+     1, "Saved access: continue a waiting login"),
+    ("src/server/connection.rs",
+     """                            manual_disconnect = true;
+                            conn.send_close_reason_no_retry("").await;""",
+     """                            manual_disconnect = true;
+                            #[cfg(windows)]
+                            crate::apnadesk_trust::ended_by_client(conn.inner.id());
+                            conn.send_close_reason_no_retry("").await;""",
+     1, "Saved access: ask again after Disconnect"),
+    ("src/server/connection.rs",
+     """                            log::info!("Change permission {} -> {}", name, enabled);
+""",
+     """                            log::info!("Change permission {} -> {}", name, enabled);
+                            #[cfg(windows)]
+                            crate::apnadesk_trust::perm_changed(conn.inner.id(), &name, enabled);
+""",
+     1, "Saved access: keep the client's permission changes"),
+    ("src/server/connection.rs",
+     """                Some(data) = rx_from_authed.recv() => {
+                    match data {
+""",
+     """                Some(data) = rx_from_authed.recv() => {
+                    match data {
+                        #[cfg(windows)]
+                        ipc::Data::Config((name, None)) if name == crate::apnadesk_trust::END_SESSION => {
+                            conn.send_close_reason_no_retry("").await;
+                            manual_disconnect = true;
+                            conn.on_close("saved access removed", true).await;
+                            break;
+                        }
+""",
+     1, "Saved access: Remove access ends the session"),
+    ("src/server/connection.rs",
+     """        self.session_last_recv_time = SESSIONS
+            .lock()""",
+     """        #[cfg(windows)]
+        crate::apnadesk_trust::opened(
+            self.inner.id(),
+            &self.apnadesk_key,
+            &self.lr,
+            crate::apnadesk_trust_store::Perms {
+                keyboard: self.keyboard,
+                clipboard: self.clipboard,
+                audio: self.audio,
+                file: self.file,
+                restart: self.restart,
+                recording: self.recording,
+            },
+            self.apnadesk_via_saved,
+        );
+        self.session_last_recv_time = SESSIONS
+            .lock()""",
+     1, "Saved access: session list and log"),
+    ("flutter/lib/models/server_model.dart",
+     """        if (!hideCm) windowManager.minimize();
+        cmHiddenTimer = null;
+      });
+    }
+    parent.target?.chatModel""",
+     """        // ApnaDesk: a session without Accept is never put out of sight.
+        if (!hideCm) settleSessionWindow();
+        cmHiddenTimer = null;
+      });
+    }
+    parent.target?.chatModel""",
+     1, "Saved access: the session window stays visible"),
 ]
 
 # (file, first line, first line AFTER the part, new text, label)
@@ -1170,8 +1432,15 @@ REGIONS = [
     ("flutter/lib/desktop/pages/server_page.dart",
      "        Offstage(\n          offstage: !client.inVoiceCall,",
      "        Offstage(\n          offstage: !client.fromSwitch,",
-     "        CmVoiceCallBar(client: client),\n"
-     "        if (client.type_() == ClientType.remote) const CmRecordBar(),\n",
+     "        Flexible(\n"
+     "          child: SingleChildScrollView(\n"
+     "            child: Column(children: [\n"
+     "              CmVoiceCallBar(client: client),\n"
+     "              if (client.type_() == ClientType.remote) const CmRecordBar(),\n"
+     "              CmAccessBar(client: client),\n"
+     "            ]),\n"
+     "          ),\n"
+     "        ),\n",
      "Client window: Answer, Mute, Devices, End call, Record"),
     ("flutter/lib/desktop/pages/desktop_home_page.dart",
      "      if (bind.isCustomClient())\n        Align(",
@@ -1197,8 +1466,11 @@ COPIES = [
     ("src/apnadesk_record_audio.rs", "src/apnadesk_record_audio.rs"),
     ("src/apnadesk_windows.rs", "src/apnadesk_windows.rs"),
     ("src/apnadesk_cursor.rs", "src/apnadesk_cursor.rs"),
+    ("src/apnadesk_trust.rs", "src/apnadesk_trust.rs"),
+    ("src/apnadesk_trust_store.rs", "src/apnadesk_trust_store.rs"),
     ("aec3", "libs/apnadesk_aec3"),
     ("VERSION", "src/apnadesk_version.txt"),
+    ("dart/apnadesk_access.dart", "flutter/lib/desktop/widgets/apnadesk_access.dart"),
     ("dart/apnadesk_record.dart", "flutter/lib/desktop/widgets/apnadesk_record.dart"),
     ("dart/apnadesk_sidebar.dart", "flutter/lib/desktop/widgets/apnadesk_sidebar.dart"),
     ("src/live_class.rs", "src/live_class.rs"),

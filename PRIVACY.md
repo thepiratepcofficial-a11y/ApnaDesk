@@ -10,6 +10,8 @@ ApnaDesk has no accounts, no adverts and no usage tracking.
 
 If the class window has a problem, it sends a short error text with your ApnaDesk ID to the class server's log, so that it can be fixed. That log is limited in size and old lines are deleted.
 
+**Saved access:** if you tick "Always allow this technician", your PC stores that technician's public key, name, ApnaDesk ID, permissions and an end date. It also keeps a log of the last 200 events (saved, connected, ended, removed). Both stay on your PC and are deleted when you uninstall ApnaDesk. When a technician connects, their app sends its public key and a signature to the PC they connect to, not to our server.
+
 **On your PC:** settings, log files and recordings stay on your PC. A recording starts only when someone presses Record. It contains the screen and both voices. The person you allow to see your screen can record it, and ApnaDesk then shows you a notice. If you record, tell the other person. Uninstall ApnaDesk to stop using the service.
 
 Questions: open an issue in this repository.
