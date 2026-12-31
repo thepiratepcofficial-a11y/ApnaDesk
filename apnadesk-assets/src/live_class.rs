@@ -73,14 +73,15 @@ async fn start(host: bool, host_id: &str) -> ResultType<()> {
         Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
     };
     let url = format!(
-        "http://127.0.0.1:{}/#role={}&id={}&pk={}&sig={}&nonce={}&host={}",
+        "http://127.0.0.1:{}/#role={}&id={}&pk={}&sig={}&nonce={}&host={}&app={}",
         listener.local_addr()?.port(),
         if host { "host" } else { "student" },
         escape(id),
         escape(pk),
         escape(sig),
         nonce,
-        escape(host_id)
+        escape(host_id),
+        escape(crate::apnadesk_voice::APP_VERSION.trim())
     );
     open_window(&url)?;
     tunnel.serve(listener).await

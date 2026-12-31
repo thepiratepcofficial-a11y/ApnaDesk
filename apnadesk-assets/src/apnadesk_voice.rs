@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+/// Written by apply-patches.py from apnadesk-assets/VERSION.
+pub const APP_VERSION: &str = include_str!("apnadesk_version.txt");
 const MIC: &str = "apnadesk-voice-mic";
 const SPEAKER: &str = "apnadesk-voice-speaker";
 const ERROR: &str = "apnadesk-voice-error";
@@ -24,6 +26,16 @@ static WATCHING: AtomicBool = AtomicBool::new(false);
 static MUTED: AtomicBool = AtomicBool::new(false);
 static OUTPUT_CHANGES: AtomicUsize = AtomicUsize::new(0);
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// In a call without a microphone, the audio service would send this PC's own
+/// sound. That contains the other person's voice, so they would hear themselves.
+pub fn silent() -> bool {
+    muted() || (active() && get_voice_call_input_device().map_or(true, |d| d.is_empty()))
+}
 
 pub fn muted() -> bool {
     MUTED.load(Ordering::Relaxed)
@@ -171,6 +183,9 @@ pub fn command(value: &str) -> bool {
         LocalConfig::set_option(MIC.into(), value.into());
         return false;
     };
+    if crate::apnadesk_record::command(cmd) {
+        return true;
+    }
     if let Some(name) = cmd.strip_prefix("speaker=") {
         LocalConfig::set_option(SPEAKER.into(), name.into());
     } else {
@@ -202,6 +217,7 @@ pub fn status(key: &str) -> Option<String> {
         "apnadesk-class-ready" => {
             Some(if hbb_common::apnadesk_tunnel::is_set_up() { "Y" } else { "N" }.into())
         }
-        _ => None,
+        "apnadesk-version" => Some(APP_VERSION.trim().into()),
+        _ => crate::apnadesk_record::status(key),
     }
 }
