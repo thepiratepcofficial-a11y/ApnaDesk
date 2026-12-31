@@ -78,6 +78,10 @@ Filename: "{sys}\sc.exe"; Parameters: "stop ApnaDesk"; Flags: runhidden waitunti
 Filename: "{sys}\sc.exe"; Parameters: "delete ApnaDesk"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServiceFallback"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ApnaDesk Service"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFirewall"
 
+[UninstallDelete]
+; The list of saved technicians must not come back with a later install.
+Type: files; Name: "{win}\ServiceProfiles\LocalService\AppData\Roaming\ApnaDesk\config\apnadesk-access.*"
+
 [Code]
 var
   Blocked: Boolean;
