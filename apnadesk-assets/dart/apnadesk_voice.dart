@@ -26,6 +26,14 @@ Future<void> showIncomingCall() async {
   await windowOnTop(null);
 }
 
+/// After Accept the window goes to the corner but stays open: Record, Mute,
+/// chat and Disconnect are in it.
+Future<void> settleSessionWindow() async {
+  if (!isWindows) return windowManager.minimize();
+  await windowManager.setAlwaysOnTop(false);
+  await windowManager.setAlignment(Alignment.bottomRight);
+}
+
 class CmVoiceCallBar extends StatefulWidget {
   final Client client;
   const CmVoiceCallBar({Key? key, required this.client}) : super(key: key);
