@@ -1,5 +1,7 @@
 name: ApnaDesk Windows
-# Windows x64 only: patches, builds the app and makes ApnaDesk-Setup.exe in one run.
+# Windows x64 only: patches, builds the app and makes the installers in one run:
+#   ApnaDesk-Setup-v<version>.exe         with Live Class
+#   ApnaDesk-Setup-v<version>-NoTeam.exe  remote support only
 # The upstream workflows are not touched. When upstream changes the versions or
 # steps of build-for-windows-flutter in flutter-build.yml, update them here too.
 
@@ -7,17 +9,18 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Create a DRAFT release for the version in apnadesk-assets/VERSION"
+        description: "Create a DRAFT release for the version in apnadesk-assets/VERSION (needs variant: both)"
         type: boolean
         default: false
       sign:
         description: "Sign with SignPath (only after SignPath has approved the project)"
         type: boolean
         default: false
-      team:
-        description: "Include Live Class (Team). Off = remote support only, no class button"
-        type: boolean
-        default: true
+      variant:
+        description: "Which installers: Team has Live Class, NoTeam is remote support only"
+        type: choice
+        options: [both, team, noteam]
+        default: both
 
 permissions:
   contents: read
@@ -52,6 +55,13 @@ jobs:
   windows:
     needs: [bridge]
     runs-on: windows-2022
+    strategy:
+      # One failed installer does not stop the other.
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.variant == 'both' && '["team","noteam"]' || format('["{0}"]', inputs.variant)) }}
+    env:
+      SUFFIX: ${{ matrix.variant == 'noteam' && '-NoTeam' || '' }}
     permissions:
       contents: read
       actions: read # SignPath reads the build details of this run
@@ -77,9 +87,17 @@ jobs:
           submodules: recursive
 
       - name: Remove Live Class for No-Team build
-        if: ${{ !inputs.team }}
+        if: ${{ matrix.variant == 'noteam' }}
         shell: pwsh
         run: Remove-Item apnadesk-assets/class-ca.pem -Force -ErrorAction SilentlyContinue
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content apnadesk-assets\VERSION -Raw).Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "setup=ApnaDesk-Setup-v$version$env:SUFFIX" >> $env:GITHUB_OUTPUT
 
       - name: Apply ApnaDesk patches
         run: python apply-patches.py
@@ -210,7 +228,7 @@ jobs:
         if: ${{ vars.STORE_IDENTITY_NAME != '' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ApnaDesk-Store-Package
+          name: ApnaDesk-Store-Package-v${{ steps.version.outputs.version }}${{ env.SUFFIX }}
           path: store/Output/ApnaDesk.msix
           if-no-files-found: error
 
@@ -247,7 +265,7 @@ jobs:
         id: unsigned-app
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: unsigned-app
+          name: unsigned-app${{ env.SUFFIX }}
           path: installer/to-sign/
           if-no-files-found: error
           retention-days: 3
@@ -312,7 +330,7 @@ jobs:
         id: unsigned-installer
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: unsigned-installer
+          name: unsigned-installer${{ env.SUFFIX }}
           path: installer/Output/ApnaDesk-Setup.exe
           if-no-files-found: error
           retention-days: 3
@@ -343,19 +361,26 @@ jobs:
           $s.SignerCertificate.Subject
           Copy-Item -Force installer\signed-installer\ApnaDesk-Setup.exe installer\Output\ApnaDesk-Setup.exe
 
-      - name: Show SHA-256
+      - name: Name the installer and show SHA-256
+        # Last, because the signing steps above expect the plain name.
         shell: pwsh
-        run: Get-FileHash installer\Output\ApnaDesk-Setup.exe -Algorithm SHA256 | Format-List
+        env:
+          SETUP: ${{ steps.version.outputs.setup }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Rename-Item installer\Output\ApnaDesk-Setup.exe "$env:SETUP.exe"
+          Get-FileHash "installer\Output\$env:SETUP.exe" -Algorithm SHA256 | Format-List
 
       - name: Upload installer
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ApnaDesk-Setup
-          path: installer/Output/ApnaDesk-Setup.exe
+          name: ${{ steps.version.outputs.setup }}
+          path: installer/Output/${{ steps.version.outputs.setup }}.exe
           if-no-files-found: error
 
   release:
-    if: ${{ inputs.publish }}
+    # A release always has both installers.
+    if: ${{ inputs.publish && inputs.variant == 'both' }}
     needs: [windows]
     runs-on: ubuntu-22.04
     permissions:
@@ -366,10 +391,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Download installer
+      - name: Download installers
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ApnaDesk-Setup
+          pattern: ApnaDesk-Setup-v*
+          merge-multiple: true
           path: ./dist
       - name: Create draft release
         # Fails if the tag already exists, so an old release is never overwritten.
@@ -387,7 +413,18 @@ jobs:
           else
             NOTE="Not code-signed yet. Windows 11 Smart App Control may block it. If it does, please keep Smart App Control on and do not install this release on that PC."
           fi
-          HASH="$(sha256sum dist/ApnaDesk-Setup.exe | cut -d' ' -f1)"
-          gh release create "v$VERSION" dist/ApnaDesk-Setup.exe --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --draft --title "ApnaDesk v$VERSION" \
-            --notes "Windows 10/11 64-bit. $NOTE Built from commit $GITHUB_SHA. SHA-256: $HASH"
+          ls -l dist
+          HASHES="$(cd dist && sha256sum ApnaDesk-Setup-v*.exe)"
+          {
+            echo "Windows 10/11 64-bit. $NOTE"
+            echo
+            echo "- \`ApnaDesk-Setup-v$VERSION.exe\`: remote support and Live Class"
+            echo "- \`ApnaDesk-Setup-v$VERSION-NoTeam.exe\`: remote support only"
+            echo
+            echo "Built from commit $GITHUB_SHA. SHA-256:"
+            echo '```'
+            echo "$HASHES"
+            echo '```'
+          } > notes.md
+          gh release create "v$VERSION" dist/ApnaDesk-Setup-v*.exe --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --draft --title "ApnaDesk v$VERSION" --notes-file notes.md
