@@ -14,6 +14,10 @@ on:
         description: "Sign with SignPath (only after SignPath has approved the project)"
         type: boolean
         default: false
+      team:
+        description: "Include Live Class (Team). Off = remote support only, no class button"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -71,6 +75,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+      - name: Remove Live Class for No-Team build
+        if: ${{ !inputs.team }}
+        shell: pwsh
+        run: Remove-Item apnadesk-assets/class-ca.pem -Force -ErrorAction SilentlyContinue
 
       - name: Apply ApnaDesk patches
         run: python apply-patches.py
