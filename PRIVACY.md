@@ -10,6 +10,6 @@ ApnaDesk has no accounts, no adverts and no usage tracking.
 
 If the class window has a problem, it sends a short error text with your ApnaDesk ID to the class server's log, so that it can be fixed. That log is limited in size and old lines are deleted.
 
-**On your PC:** settings, log files and recordings stay on your PC. A recording starts only when someone presses Record. The person you allow to see your screen can record what they see. Uninstall ApnaDesk to stop using the service.
+**On your PC:** settings, log files and recordings stay on your PC. A recording starts only when someone presses Record. It contains the screen and both voices. The person you allow to see your screen can record it, and ApnaDesk then shows you a notice. If you record, tell the other person. Uninstall ApnaDesk to stop using the service.
 
 Questions: open an issue in this repository.

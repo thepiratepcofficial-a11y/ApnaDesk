@@ -4,7 +4,7 @@ Free, open-source remote support and live classes for Windows 10 and 11 (64-bit)
 
 - **Remote support by ID.** The person being helped clicks Accept for every session. There is no password.
 - **Voice call and chat** during a session, with echo cancellation for people without a headset.
-- **Recording.** Both people can record the session picture. Files go to `Videos\ApnaDesk`.
+- **Recording.** Both people can record the session with both voices. Files go to `Videos\ApnaDesk` (.webm or .mkv). The person being helped sees when the other side records.
 - **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute or remove anyone. A class never gives control of a PC.
 - No accounts, no usage limits, no router settings.
 

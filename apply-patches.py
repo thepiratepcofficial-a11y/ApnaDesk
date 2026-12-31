@@ -123,6 +123,12 @@ PATCHES = [
      "mod apnadesk_echo;\n"
      '#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]\n'
      "mod apnadesk_record;\n"
+     '#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]\n'
+     "mod apnadesk_record_audio;\n"
+     "#[cfg(windows)]\n"
+     "mod apnadesk_windows;\n"
+     "#[cfg(windows)]\n"
+     "mod apnadesk_cursor;\n"
      "#[cfg(windows)]\nmod live_class;\n"
      "mod kcp_stream;",
      1, "Register the voice and Live Class modules"),
@@ -181,6 +187,8 @@ PATCHES = [
                     *echo = None;
                     packet
                 };
+                #[cfg(windows)]
+                sent.add(packet.iter().copied());
                 sender.submit(packet);""",
      1, "Voice: echo cancellation and mute"),
     ("src/server/audio_service.rs",
@@ -191,6 +199,8 @@ PATCHES = [
         rechannel_buffer: Vec<f32>,
         #[cfg(windows)]
         echo: Option<crate::apnadesk_echo::EchoCanceller>,
+        #[cfg(windows)]
+        sent: crate::apnadesk_record_audio::Tap,
     }""",
      1, "Voice: echo canceller field"),
     ("src/server/audio_service.rs",
@@ -203,6 +213,11 @@ PATCHES = [
                 ),
                 #[cfg(windows)]
                 echo: None,
+                #[cfg(windows)]
+                sent: crate::apnadesk_record_audio::Tap::new(
+                    config.output_rate,
+                    config.encode_channel,
+                ),
 """,
      1, "Voice: echo canceller start"),
     ("src/server/audio_service.rs",
@@ -211,6 +226,8 @@ PATCHES = [
      """            let rechannel_buffer = &mut self.rechannel_buffer;
             #[cfg(windows)]
             let echo = &mut self.echo;
+            #[cfg(windows)]
+            let sent = &self.sent;
 """,
      1, "Voice: echo canceller use"),
     ("src/client.rs",
@@ -286,6 +303,7 @@ name = "arboard"
     # ---- recording ---------------------------------------------------------------
     ("libs/scrap/src/common/record.rs",
      "const MIN_SECS: u64 = 1;",
+     '#[path = "apnadesk_mkv.rs"]\npub mod apnadesk_mkv;\n'
      '#[path = "apnadesk_record_state.rs"]\npub mod apnadesk_state;\n\nconst MIN_SECS: u64 = 1;',
      1, "Recording: status"),
     ("libs/scrap/src/common/record.rs",
@@ -335,22 +353,131 @@ name = "arboard"
     list.frames.iter().any(|f| f.key)
 }
 
-fn apnadesk_finished(filename: &str, state: &RecordState) {
-    let kept = matches!(state, RecordState::WriteTail)
-        && std::fs::metadata(filename).map_or(false, |m| m.len() > 0);
-    apnadesk_state::finished(filename, kept);
+/// Picture and sound of every codec in one file; see apnadesk_mkv.rs.
+struct ApnaRecorder {
+    file: std::sync::Arc<std::sync::Mutex<apnadesk_mkv::Mkv>>,
+    ctx: RecorderContext,
+    ctx2: RecorderContext2,
+    written: bool,
+    start: Instant,
+}
+
+impl RecorderApi for ApnaRecorder {
+    fn new(ctx: RecorderContext, ctx2: RecorderContext2) -> ResultType<Self> {
+        use apnadesk_mkv::Codec;
+        let codec = match ctx2.format {
+            CodecFormat::VP8 => Codec::Vp8,
+            CodecFormat::VP9 => Codec::Vp9,
+            CodecFormat::AV1 => Codec::Av1,
+            CodecFormat::H264 => Codec::H264,
+            CodecFormat::H265 => Codec::H265,
+            _ => bail!("unsupported codec type"),
+        };
+        let file = apnadesk_mkv::Mkv::new(&ctx2.filename, codec, ctx2.width, ctx2.height)?;
+        let file = std::sync::Arc::new(std::sync::Mutex::new(file));
+        apnadesk_state::add_file(&file);
+        Ok(Self {
+            file,
+            ctx,
+            ctx2,
+            written: false,
+            start: Instant::now(),
+        })
+    }
+
+    fn write_video(&mut self, frame: &EncodedVideoFrame) -> bool {
+        let ok = self.file.lock().map_or(false, |mut f| {
+            f.video(&frame.data, frame.pts, frame.key, Instant::now())
+        });
+        self.written |= ok;
+        ok
+    }
+}
+
+impl Drop for ApnaRecorder {
+    fn drop(&mut self) {
+        apnadesk_state::remove_file(&self.file);
+        let (saved, heard) = match self.file.lock() {
+            Ok(mut f) => {
+                let result = f.finish(Instant::now());
+                if let Err(e) = &result {
+                    log::error!("Recording {}: {e}", self.ctx2.filename);
+                }
+                (result.is_ok(), f.heard())
+            }
+            Err(_) => (false, false),
+        };
+        let long = self.start.elapsed().as_secs() >= MIN_SECS;
+        let kept = saved && self.written && long;
+        let mut state = RecordState::WriteTail;
+        if !self.written || !long {
+            std::fs::remove_file(&self.ctx2.filename).ok();
+            state = RecordState::RemoveFile;
+        }
+        apnadesk_state::finished(&self.ctx2.filename, kept, heard);
+        self.ctx.tx.as_ref().map(|tx| tx.send(state));
+    }
 }
 
 struct WebmRecorder {
 """,
      1, "Recording: key frame check"),
     ("libs/scrap/src/common/record.rs",
-     """        }
-        self.ctx.tx.as_ref().map(|tx| tx.send(state));""",
-     """        }
-        apnadesk_finished(&self.ctx2.filename, &state);
-        self.ctx.tx.as_ref().map(|tx| tx.send(state));""",
-     2, "Recording: saved"),
+     """            self.inner = match format {
+                CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1 => Some(Box::new(
+                    WebmRecorder::new(self.ctx.clone(), (*ctx2).clone())?,
+                )),
+                #[cfg(feature = "hwcodec")]
+                _ => Some(Box::new(HwRecorder::new(
+                    self.ctx.clone(),
+                    (*ctx2).clone(),
+                )?)),
+                #[cfg(not(feature = "hwcodec"))]
+                _ => bail!("unsupported codec type"),
+            };
+""",
+     """            self.inner = Some(Box::new(ApnaRecorder::new(
+                self.ctx.clone(),
+                (*ctx2).clone(),
+            )?));
+""",
+     1, "Recording: one file for picture and sound"),
+    ("libs/scrap/src/common/record.rs",
+     """                ".webm"
+            } else {
+                ".mp4"
+            };""",
+     """                ".webm"
+            } else {
+                ".mkv"
+            };""",
+     1, "Recording: file type"),
+    ("libs/scrap/src/common/record.rs",
+     "        if old_pts.clone().unwrap_or_default() > pts {\n",
+     "        // ApnaDesk: the file writer handles a clock that starts again, so a\n"
+     "        // restarted encoder no longer cuts the recording in two.\n"
+     "        if false && old_pts.clone().unwrap_or_default() > pts {\n",
+     1, "Recording: stays in one file"),
+    ("src/client.rs",
+     """        self.record = false;
+        if start {
+""",
+     """        self.record = false;
+        if start {
+            #[cfg(windows)]
+            crate::apnadesk_record_audio::start();
+""",
+     1, "Recording: sound on the technician's side"),
+    ("src/server/video_service.rs",
+     """    let recorder = if record_incoming {
+        use crate::hbbs_http::record_upload;
+""",
+     """    let recorder = if record_incoming {
+        #[cfg(windows)]
+        crate::apnadesk_record_audio::start();
+        use crate::hbbs_http::record_upload;
+""",
+     1, "Recording: sound on the client's side"),
     ("src/client.rs",
      """        } else {
             self.recorder = Default::default();
@@ -417,6 +544,66 @@ struct WebmRecorder {
      "import 'package:flutter/material.dart';\n",
      "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_record.dart';\n",
      1, "Recording: import"),
+    ("src/server/input_service.rs",
+     "    data.id = crate::cursor_content_id(data.width, data.height, data.hotx, data.hoty, &data.colors);\n",
+     """    #[cfg(windows)]
+    let standard = crate::apnadesk_cursor::standard(data.id);
+    #[cfg(not(windows))]
+    let standard: Option<u64> = None;
+    data.id = standard.unwrap_or_else(|| {
+        crate::cursor_content_id(data.width, data.height, data.hotx, data.hoty, &data.colors)
+    });
+""",
+     1, "Pointer: standard shapes have a name"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """                      onClick: () {
+                        handleAccept(context);
+                        windowManager.minimize();
+                      },
+                      text: 'Accept',""",
+     """                      onClick: () {
+                        handleAccept(context);
+                        settleSessionWindow();
+                      },
+                      text: 'Accept',""",
+     1, "Client window: stays open after Accept, so Record can be found"),
+    ("flutter/lib/native/custom_cursor.dart",
+     """    return _shownCursor(cursor);
+  } else {
+    final key = cursor.nativeKey(cache, scale);
+""",
+     """    return _shownCursor(cursor);
+  } else {
+    final standard = isWindows ? _standardCursors[cache.id] : null;
+    if (standard != null) return standard;
+    final key = cursor.nativeKey(cache, scale);
+""",
+     1, "Pointer: standard shapes are drawn by Windows"),
+    ("flutter/lib/native/custom_cursor.dart",
+     "MouseCursor buildCursorOfCache(\n",
+     """/// ApnaDesk: the names from apnadesk_cursor.rs. Windows draws these itself, always
+/// sharp and in the right size.
+const _standardCursors = <String, MouseCursor>{
+  kPreDefaultCursorId: SystemMouseCursors.basic,
+  kPreForbiddenCursorId: SystemMouseCursors.forbidden,
+  '1': SystemMouseCursors.basic,
+  '2': SystemMouseCursors.text,
+  '3': SystemMouseCursors.click,
+  '4': SystemMouseCursors.wait,
+  '5': SystemMouseCursors.progress,
+  '6': SystemMouseCursors.precise,
+  '7': SystemMouseCursors.resizeLeftRight,
+  '8': SystemMouseCursors.resizeUpDown,
+  '9': SystemMouseCursors.resizeUpLeftDownRight,
+  '10': SystemMouseCursors.resizeUpRightDownLeft,
+  '11': SystemMouseCursors.allScroll,
+  '12': SystemMouseCursors.forbidden,
+  '13': SystemMouseCursors.help,
+};
+
+MouseCursor buildCursorOfCache(
+""",
+     1, "Pointer: list of standard shapes"),
     # ---- remote pointer ------------------------------------------------------------
     # Windows draws odd-sized cursor bitmaps with a stray line at the edge.
     ("flutter/lib/native/custom_cursor.dart",
@@ -1006,6 +1193,10 @@ COPIES = [
     ("src/apnadesk_echo.rs", "src/apnadesk_echo.rs"),
     ("src/apnadesk_record.rs", "src/apnadesk_record.rs"),
     ("src/apnadesk_record_state.rs", "libs/scrap/src/common/apnadesk_record_state.rs"),
+    ("src/apnadesk_mkv.rs", "libs/scrap/src/common/apnadesk_mkv.rs"),
+    ("src/apnadesk_record_audio.rs", "src/apnadesk_record_audio.rs"),
+    ("src/apnadesk_windows.rs", "src/apnadesk_windows.rs"),
+    ("src/apnadesk_cursor.rs", "src/apnadesk_cursor.rs"),
     ("aec3", "libs/apnadesk_aec3"),
     ("VERSION", "src/apnadesk_version.txt"),
     ("dart/apnadesk_record.dart", "flutter/lib/desktop/widgets/apnadesk_record.dart"),
