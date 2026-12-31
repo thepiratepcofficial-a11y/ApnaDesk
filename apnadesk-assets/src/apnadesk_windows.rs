@@ -155,3 +155,68 @@ mod tests {
         assert_eq!(file_name("C:\\Program Files\\ApnaDesk\\ApnaDesk.exe"), "apnadesk.exe");
     }
 }
+
+/// A notice at the clock. Used when someone connects without a new Accept.
+pub fn notify(title: &str, text: &str) {
+    let (title, text) = (title.to_owned(), text.to_owned());
+    std::thread::spawn(move || unsafe { balloon(&title, &text) });
+}
+
+fn copy_text(to: &mut [u16], text: &str) {
+    let max = to.len() - 1; // the last one stays 0
+    for (t, c) in to[..max].iter_mut().zip(text.encode_utf16()) {
+        *t = c;
+    }
+}
+
+unsafe fn balloon(title: &str, text: &str) {
+    use winapi::um::{libloaderapi::GetModuleHandleW, shellapi::*};
+    const SECONDS: u64 = 12;
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let module = GetModuleHandleW(std::ptr::null());
+    let owner = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        std::ptr::null(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null_mut(),
+    );
+    if owner.is_null() {
+        return;
+    }
+    const APP_ICON: u16 = 101; // IDI_APP_ICON in the Flutter runner
+    let mut icon = LoadIconW(module, MAKEINTRESOURCEW(APP_ICON));
+    if icon.is_null() {
+        icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    }
+    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as DWORD;
+    data.hWnd = owner;
+    data.uID = 1;
+    data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+    data.hIcon = icon;
+    data.dwInfoFlags = NIIF_WARNING;
+    copy_text(&mut data.szTip, "ApnaDesk");
+    copy_text(&mut data.szInfoTitle, title);
+    copy_text(&mut data.szInfo, text);
+    if Shell_NotifyIconW(NIM_ADD, &mut data) == 0 {
+        log::warn!("The notice was not shown: {}", std::io::Error::last_os_error());
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < SECONDS {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Shell_NotifyIconW(NIM_DELETE, &mut data);
+    DestroyWindow(owner);
+}

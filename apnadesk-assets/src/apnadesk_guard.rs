@@ -52,8 +52,13 @@ fn mark_local() {
 }
 
 fn local_user_active() -> bool {
+    local_input_within(LOCAL_IDLE_MS)
+}
+
+/// True if this PC's own mouse or keyboard was used in the last `ms`.
+pub fn local_input_within(ms: u64) -> bool {
     let last = LAST_LOCAL.load(Ordering::Relaxed);
-    last != 0 && now_ms().saturating_sub(last) < LOCAL_IDLE_MS
+    last != 0 && now_ms().saturating_sub(last) < ms
 }
 
 /// `is_up`: button release. `needs_target`: button press or wheel.
@@ -119,7 +124,7 @@ unsafe fn is_own_window(hwnd: HWND) -> bool {
     ok != FALSE && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() == *own
 }
 
-fn start_hooks() {
+pub fn start_hooks() {
     HOOKS.call_once(|| {
         std::thread::spawn(|| unsafe {
             let module = GetModuleHandleW(std::ptr::null());

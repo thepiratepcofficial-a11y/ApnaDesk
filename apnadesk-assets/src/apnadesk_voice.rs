@@ -183,7 +183,7 @@ pub fn command(value: &str) -> bool {
         LocalConfig::set_option(MIC.into(), value.into());
         return false;
     };
-    if crate::apnadesk_record::command(cmd) {
+    if crate::apnadesk_trust::command(cmd) || crate::apnadesk_record::command(cmd) {
         return true;
     }
     if let Some(name) = cmd.strip_prefix("speaker=") {
@@ -218,6 +218,6 @@ pub fn status(key: &str) -> Option<String> {
             Some(if hbb_common::apnadesk_tunnel::is_set_up() { "Y" } else { "N" }.into())
         }
         "apnadesk-version" => Some(APP_VERSION.trim().into()),
-        _ => crate::apnadesk_record::status(key),
+        _ => crate::apnadesk_trust::status(key).or_else(|| crate::apnadesk_record::status(key)),
     }
 }
