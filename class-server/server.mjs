@@ -8,14 +8,16 @@
 import { createHmac, createPublicKey, randomBytes, verify, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { createRelay, parsePorts, splitter } from './relay.mjs';
 
 const env = process.env;
 const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
+const VERSION = '0.1.4';
 const LK_KEY = need('LIVEKIT_API_KEY');
 const LK_SECRET = need('LIVEKIT_API_SECRET');
 const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
@@ -80,14 +82,28 @@ function jwt(claims, ttl) {
   const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: LK_KEY, nbf: t - 10, exp: t + ttl, ...claims })}`;
   return `${body}.${createHmac('sha256', LK_SECRET).update(body).digest('base64url')}`;
 }
+// The message says what the teacher can do; the code tells the server owner what broke.
 async function livekit(method, data, grant) {
-  const r = await fetch(new URL(`/twirp/livekit.RoomService/${method}`, LK_URL), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${jwt({ video: grant }, 60)}` },
-    body: JSON.stringify(data),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Fail(502, `LiveKit ${method} failed (${r.status})`);
+  let r;
+  try {
+    r = await fetch(new URL(`/twirp/livekit.RoomService/${method}`, LK_URL), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${jwt({ video: grant }, 60)}` },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (e) {
+    log(`PROBLEM M1: LiveKit does not answer at ${LK_URL.origin} (${e.cause?.code || e.name}). Is it running?`);
+    throw new Fail(503, 'The class server is on, but its sound and video service is not running. The server owner must start it. (M1)');
+  }
+  if (r.status === 401) {
+    log('PROBLEM M2: LiveKit refused our key. LIVEKIT_API_KEY / LIVEKIT_API_SECRET in .env must match livekit.yaml "keys:".');
+    throw new Fail(502, 'The class server has the wrong key for its sound and video service. The server owner must fix it. (M2)');
+  }
+  if (!r.ok) {
+    log(`PROBLEM M3: LiveKit ${method} answered ${r.status}: ${(await r.text().catch(() => '')).slice(0, 200)}`);
+    throw new Fail(502, `The sound and video service gave an error. Try again. (M3-${r.status})`);
+  }
   return r.json();
 }
 const admin = (c) => ({ roomAdmin: true, room: c.room });
@@ -99,7 +115,24 @@ const joinToken = (c, pid, name, isHost) => jwt({
         canPublishSources: ['microphone', 'camera'] },
 }, 120);
 
+// ---- media through our own port ---------------------------------------------
+// LiveKit's UDP ports on this server. Add yours here if livekit.yaml uses others.
+const relay = createRelay({
+  secret: LK_SECRET, log, ports: parsePorts(env.MEDIA_UDP || '7882,50000-60000'),
+  person(user) {
+    const [name, pid] = user.split(':');
+    for (const c of classes.values()) if (c.room === name && (pid === c.hostPid || c.members.has(pid))) return socketsOf(c, pid);
+    return null;
+  },
+});
+const mediaLogin = (c, pid) => ({ username: `${c.room}:${pid}`, credential: relay.password(`${c.room}:${pid}`) });
+
 // ---- classes --------------------------------------------------------------
+function socketsOf(c, pid) {
+  let set = c.sockets.get(pid);
+  if (!set) c.sockets.set(pid, (set = new Set()));
+  return set;
+}
 function endClass(c, reason) {
   if (c.ended) return;
   c.ended = reason;
@@ -131,6 +164,7 @@ async function muteTracks(c, pid, kind) {
   }
 }
 
+const checked = { at: 0, result: null };
 const api = {
   async 'host/start'(s, b) {
     const old = classes.get(s.id);
@@ -145,7 +179,7 @@ const api = {
     classes.set(s.id, c);
     s.cls = c;
     log(`class ${c.room} started`);
-    return { token: joinToken(c, c.hostPid, c.hostName, true), title: c.title, max: MAX_STUDENTS };
+    return { token: joinToken(c, c.hostPid, c.hostName, true), title: c.title, max: MAX_STUDENTS, media: mediaLogin(c, c.hostPid) };
   },
   async 'host/allow'(s, b) {
     const c = hostClass(s);
@@ -203,6 +237,22 @@ const api = {
     s.cls = s.me = undefined;
     return {};
   },
+  // The window asks this before "Start class", so a server fault is seen early.
+  async check(s) {
+    if (now() - checked.at > 10e3) {
+      checked.at = now();
+      checked.result = livekit('ListRooms', {}, { roomList: true }).then(() => null, (e) => e);
+    }
+    const e = await checked.result;
+    if (e) { checked.at = 0; throw new Fail(e.code || 503, e.message); }
+    return { id: s.id, server: VERSION };
+  },
+  // Problems in the window are written to our log, so the owner can see the reason.
+  async report(s, b) {
+    s.reports = (s.reports || 0) + 1;
+    if (s.reports <= 30) log(`WINDOW ${s.id} [${cleanName(b.step)}] ${String(b.text || '').replace(/[\p{C}]/gu, ' ').slice(0, 300)}`);
+    return {};
+  },
   // Polled every 2 seconds by both sides.
   async state(s) {
     const c = s.cls;
@@ -218,9 +268,9 @@ const api = {
   async token(s) {
     const { cls: c, me: m } = s;
     if (!c || c.ended) throw new Fail(410, 'The class has ended.');
-    if (c.hostSession === s) return { token: joinToken(c, c.hostPid, c.hostName, true) };
+    if (c.hostSession === s) return { token: joinToken(c, c.hostPid, c.hostName, true), title: c.title, media: mediaLogin(c, c.hostPid) };
     if (m?.status !== 'allowed') throw new Fail(403, 'The host has not allowed you yet.');
-    return { token: joinToken(c, m.pid, m.name, false), hostPid: c.hostPid };
+    return { token: joinToken(c, m.pid, m.name, false), title: c.title, hostPid: c.hostPid, media: mediaLogin(c, m.pid) };
   },
 };
 
@@ -245,12 +295,14 @@ const FILES = new Map([['/', 'index.html'], ['/app.js', 'app.js'], ['/style.css'
   .map(([u, f]) => [u, { body: readFileSync(path.join(PUBLIC, f)), type: TYPES[path.extname(f)] }]));
 const SECURE = {
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store', 'x-frame-options': 'DENY',
-  'content-security-policy': "default-src 'self'; connect-src 'self' ws://127.0.0.1:*; media-src 'self' blob: mediastream:; img-src 'self' data:; worker-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'content-security-policy': "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://*.localhost:*; media-src 'self' blob: mediastream:; img-src 'self' data:; worker-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 
 // Only the app's local bridge may talk to us. This stops a website in the
 // user's normal browser from driving the class through the open local port.
-const localHost = (req) => /^127\.0\.0\.1:\d{1,5}$/.test(req.headers.host || '');
+// r1.localhost, r2.localhost... are the same PC. The window uses them to ask for
+// the microphone again after someone pressed Block.
+const localHost = (req) => /^(127\.0\.0\.1|r\d{1,3}\.localhost):\d{1,5}$/.test(req.headers.host || '');
 const sameOrigin = (req) => !req.headers.origin || req.headers.origin === `http://${req.headers.host}`;
 
 const hits = new Map(); // ip -> [count, windowStart]
@@ -283,7 +335,7 @@ async function handle(req, res) {
       }
       const f = FILES.get(url.pathname);
       if (!f) throw new Fail(404, 'Not found');
-      return res.writeHead(200, { ...SECURE, 'content-type': f.type }).end(f.body);
+      return res.writeHead(200, { ...SECURE, 'content-type': f.type }).end(f.type.startsWith('text/html') ? f.body.toString().replace('{SERVER_VERSION}', VERSION) : f.body);
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) throw new Fail(404, 'Not found');
     const name = url.pathname.slice(5);
@@ -296,7 +348,8 @@ async function handle(req, res) {
     return send(200, await api[name](s, data));
   } catch (e) {
     if (!(e instanceof Fail)) log('error', e);
-    if (!res.headersSent) send(e.code >= 400 ? e.code : 500, { error: e instanceof Fail ? e.message : 'Server error' });
+    else if (e.code !== 404 || req.method === 'POST') log(`refused ${req.url.split('?')[0]}: ${e.code} ${e.message}`);
+    if (!res.headersSent) send(e.code >= 400 ? e.code : 500, { error: e instanceof Fail ? e.message : 'The class server had an error. Try again.' });
   }
 }
 
@@ -327,8 +380,7 @@ function upgrade(req, sock, head) {
     up.write(head);
     up.pipe(sock).pipe(up);
   });
-  const set = m.c.sockets.get(m.pid) || new Set();
-  m.c.sockets.set(m.pid, set.add(sock));
+  const set = socketsOf(m.c, m.pid).add(sock);
   const done = () => { set.delete(sock); sock.destroy(); up.destroy(); };
   up.on('error', done).on('close', done);
   sock.on('close', done);
@@ -342,10 +394,16 @@ function validate(req, res) {
 }
 
 const onRequest = (req, res) => (req.method === 'GET' && /^\/rtc\/.*validate/.test(req.url) ? validate(req, res) : handle(req, res));
-const server = env.TLS_CERT
-  ? https.createServer({ cert: readFileSync(env.TLS_CERT), key: readFileSync(need('TLS_KEY')), minVersion: 'TLSv1.2' }, onRequest)
-  : http.createServer(onRequest);
-server.on('upgrade', upgrade).on('tlsClientError', () => {});
-server.keepAliveTimeout = 65e3;
+const web = http.createServer(onRequest).on('upgrade', upgrade);
+web.keepAliveTimeout = 65e3;
 if (!env.TLS_CERT && env.ALLOW_PLAIN !== '1') { console.error('Set TLS_CERT and TLS_KEY'); process.exit(1); }
-server.listen(PORT, env.BIND || '0.0.0.0', () => log(`ApnaDesk Live Class on port ${PORT}`));
+const incoming = splitter(web, relay);
+const server = env.TLS_CERT
+  ? tls.createServer({ cert: readFileSync(env.TLS_CERT), key: readFileSync(need('TLS_KEY')), minVersion: 'TLSv1.2', ALPNProtocols: ['http/1.1'] }, incoming)
+  : net.createServer(incoming);
+server.on('tlsClientError', () => {});
+server.listen(PORT, env.BIND || '0.0.0.0', () => {
+  log(`ApnaDesk Live Class ${VERSION} on port ${PORT}`);
+  livekit('ListRooms', {}, { roomList: true }).then(() => log('LiveKit answers and the key is right.'), () => {});
+  try { registeredKey('0'); log('hbbs database can be read.'); } catch (e) { log('PROBLEM M4: hbbs database:', e.message); }
+});

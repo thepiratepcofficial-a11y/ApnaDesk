@@ -18,10 +18,12 @@ services:
       TLS_CERT: /app/certs/server.crt
       TLS_KEY: /app/certs/server.key
       PORT: "7443"
+      MEDIA_UDP: "7882,50000-60000"   # LiveKit's UDP ports (rtc: in livekit.yaml)
       MAX_STUDENTS: "15"
       MAX_CLASS_HOURS: "3"
     volumes:
       - ./server.mjs:/app/server.mjs:ro
+      - ./relay.mjs:/app/relay.mjs:ro
       - ./public:/app/public:ro
       - ./certs:/app/certs:ro
       - ${HBBS_DIR:?set in .env}:/hbbs:ro
