@@ -10,6 +10,10 @@ on:
         description: "Create a DRAFT release for the version in apnadesk-assets/VERSION"
         type: boolean
         default: false
+      sign:
+        description: "Sign with SignPath (only after SignPath has approved the project)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,7 +48,24 @@ jobs:
   windows:
     needs: [bridge]
     runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: read # SignPath reads the build details of this run
     steps:
+      - name: Check signing settings
+        # Fails before the long build.
+        if: ${{ inputs.sign }}
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POLICY: ${{ vars.SIGNPATH_POLICY_SLUG }}
+        run: |
+          foreach ($n in 'TOKEN', 'ORG', 'PROJECT', 'POLICY') {
+            if (-not [Environment]::GetEnvironmentVariable($n)) { throw "Signing was asked for, but $n is not set. See SIGNING.md." }
+          }
+
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -166,17 +187,156 @@ jobs:
             if (-not (Test-Path ".\installer\payload\$f")) { throw "Missing from build: $f" }
           }
 
-      - name: Build installer
+      - name: Pack for Microsoft Store
+        # Runs only after the owner reserved the app name and set the three variables.
+        if: ${{ vars.STORE_IDENTITY_NAME != '' }}
+        shell: pwsh
+        env:
+          STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          STORE_PUBLISHER_NAME: ${{ vars.STORE_PUBLISHER_NAME }}
+        run: .\store\make-msix.ps1 -Payload .\installer\payload -Output .\store\Output\ApnaDesk.msix
+
+      - name: Upload Store package
+        if: ${{ vars.STORE_IDENTITY_NAME != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ApnaDesk-Store-Package
+          path: store/Output/ApnaDesk.msix
+          if-no-files-found: error
+
+      - name: Prepare installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item apnadesk-assets\apnadesk.ico installer\apnadesk.ico
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      # ---- signing 1 of 2: the app, its DLLs and the uninstaller ----
+      # The order matters: files inside the installer must be signed before it is made.
+      - name: Collect files to sign
+        if: ${{ inputs.sign }}
+        id: collect
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content apnadesk-assets\VERSION -Raw).Trim()
-          Copy-Item apnadesk-assets\apnadesk.ico installer\apnadesk.ico
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DMyAppVersion=$version" installer\ApnaDesk.iss
+          New-Item -ItemType Directory -Force installer\uninst, installer\to-sign | Out-Null
+          # The first run stops on purpose and leaves the uninstaller here to be signed.
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DMyAppVersion=$version" "/DSignedUninstDir=$PWD\installer\uninst" installer\ApnaDesk.iss
+          $uninst = @(Get-ChildItem installer\uninst\uninst-*.e32)
+          if ($uninst.Count -ne 1) { throw "Expected one uninstaller, found $($uninst.Count)" }
+          Copy-Item $uninst[0].FullName installer\to-sign\uninstaller.exe
+          foreach ($f in 'ApnaDesk.exe', 'librustdesk.dll', 'dylib_virtual_display.dll', '*_plugin.dll') {
+            Copy-Item "installer\payload\$f" installer\to-sign\
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
+
+      - name: Upload files to sign
+        if: ${{ inputs.sign }}
+        id: unsigned-app
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: unsigned-app
+          path: installer/to-sign/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Sign app files
+        # Waits until an approver accepts the request on app.signpath.io.
+        if: ${{ inputs.sign }}
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.unsigned-app.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: installer/signed-app
+          parameters: |
+            version: ${{ toJSON(steps.collect.outputs.version) }}
+
+      - name: Put signed files back
+        if: ${{ inputs.sign }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in Get-ChildItem installer\to-sign -File) {
+            $signed = "installer\signed-app\$($f.Name)"
+            $s = Get-AuthenticodeSignature $signed
+            if ($s.Status -ne 'Valid') { throw "$($f.Name): signature is $($s.Status)" }
+            if ($f.Name -eq 'uninstaller.exe') {
+              Copy-Item -Force $signed (Get-ChildItem installer\uninst\uninst-*.e32).FullName
+            } else {
+              Copy-Item -Force $signed "installer\payload\$($f.Name)"
+            }
+          }
+
+      - name: List program files without a signature
+        # Smart App Control looks at every one of these, not only at ApnaDesk.exe.
+        shell: pwsh
+        run: |
+          Get-ChildItem installer\payload -Recurse -File -Include *.exe, *.dll |
+            Get-AuthenticodeSignature | Where-Object Status -ne 'Valid' |
+            ForEach-Object { "$($_.Status)  $(Split-Path $_.Path -Leaf)" }
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          STORE_URL: ${{ vars.STORE_URL }}
+          SIGN: ${{ inputs.sign }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content apnadesk-assets\VERSION -Raw).Trim()
+          $options = @("/DMyAppVersion=$version")
+          if ($env:SIGN -eq 'true') { $options += "/DSignedUninstDir=$PWD\installer\uninst" }
+          if ($env:STORE_URL) { $options += "/DStoreUrl=$env:STORE_URL" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" $options installer\ApnaDesk.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash installer\Output\ApnaDesk-Setup.exe -Algorithm SHA256 | Format-List
+
+      # ---- signing 2 of 2: the installer itself ----
+      - name: Upload installer to sign
+        if: ${{ inputs.sign }}
+        id: unsigned-installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: unsigned-installer
+          path: installer/Output/ApnaDesk-Setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Sign installer
+        if: ${{ inputs.sign }}
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: installer/signed-installer
+          parameters: |
+            version: ${{ toJSON(steps.collect.outputs.version) }}
+
+      - name: Use the signed installer
+        if: ${{ inputs.sign }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $s = Get-AuthenticodeSignature installer\signed-installer\ApnaDesk-Setup.exe
+          if ($s.Status -ne 'Valid') { throw "Installer signature is $($s.Status)" }
+          if (-not $s.TimeStamperCertificate) { throw 'The signature has no time stamp, so it would expire' }
+          $s.SignerCertificate.Subject
+          Copy-Item -Force installer\signed-installer\ApnaDesk-Setup.exe installer\Output\ApnaDesk-Setup.exe
+
+      - name: Show SHA-256
+        shell: pwsh
+        run: Get-FileHash installer\Output\ApnaDesk-Setup.exe -Algorithm SHA256 | Format-List
 
       - name: Upload installer
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -206,13 +366,19 @@ jobs:
         # Fails if the tag already exists, so an old release is never overwritten.
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ inputs.sign }}
         run: |
           VERSION="$(tr -d '[:space:]' < apnadesk-assets/VERSION)"
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::v$VERSION already exists. Raise apnadesk-assets/VERSION first."
             exit 1
           fi
+          if [ "$SIGNED" = true ]; then
+            NOTE="Signed by SignPath Foundation."
+          else
+            NOTE="Not code-signed yet. Windows 11 Smart App Control may block it. If it does, please keep Smart App Control on and do not install this release on that PC."
+          fi
           HASH="$(sha256sum dist/ApnaDesk-Setup.exe | cut -d' ' -f1)"
           gh release create "v$VERSION" dist/ApnaDesk-Setup.exe --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --draft --title "ApnaDesk v$VERSION" \
-            --notes "Windows 10/11 64-bit. Built from commit $GITHUB_SHA. SHA-256: $HASH"
+            --notes "Windows 10/11 64-bit. $NOTE Built from commit $GITHUB_SHA. SHA-256: $HASH"
