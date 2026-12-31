@@ -22,21 +22,22 @@
       <label>Speaker <select data-kind="audiooutput"></select></label>
       <button type="button" id="test-speaker" class="plain">Test speaker</button>
       <label id="cam-row" hidden>Camera <select data-kind="videoinput"></select></label>
-      <p id="dev-msg" class="problem" role="alert" hidden></p>
+      <div class="trouble" role="alert" hidden></div>
     </section>
     <div>
-      <form id="host-form" hidden>
+      <form id="host-form" novalidate hidden>
         <h2>Start a class</h2>
         <label>Your name <input name="name" maxlength="40" required autocomplete="off"></label>
         <label>Class title <input name="title" maxlength="40" placeholder="Live class" autocomplete="off"></label>
         <button>Start class</button>
       </form>
-      <form id="join-form" hidden>
+      <form id="join-form" novalidate hidden>
         <h2>Join a class</h2>
         <label>Host's ApnaDesk ID <input name="host" inputmode="numeric" maxlength="24" required autocomplete="off"></label>
         <label>Your name <input name="name" maxlength="40" required autocomplete="off"></label>
         <button>Ask to join</button>
       </form>
+      <p id="form-msg" class="problem" role="alert" hidden></p>
       <section id="waiting" hidden>
         <h2>Waiting for the host</h2>
         <p id="wait-text"></p>
@@ -46,8 +47,10 @@
         <h2 id="over-text"></h2>
         <button type="button" id="again">Back</button>
       </section>
+      <ul id="steps" class="steps" aria-live="polite" hidden></ul>
     </div>
   </div>
+  <p id="versions" class="versions">Class server v{SERVER_VERSION}</p>
 </main>
 
 <main id="room" class="room" hidden>
@@ -56,6 +59,7 @@
     <p id="stage-text"></p>
   </section>
   <aside aria-label="People">
+    <div class="trouble" role="alert" hidden></div>
     <section id="requests" hidden>
       <h2>Wants to join <span id="req-count"></span></h2>
       <ul id="req-list"></ul>
@@ -64,7 +68,7 @@
     <ul id="people"></ul>
   </aside>
   <footer>
-    <div class="info"><strong id="title"></strong> <span id="room-info"></span></div>
+    <div class="info"><strong id="title"></strong> <span id="room-info"></span> <span id="room-version"></span></div>
     <div class="controls">
       <button type="button" id="mic" aria-pressed="true">Mute mic</button>
       <button type="button" id="cam" aria-pressed="false">Camera on</button>

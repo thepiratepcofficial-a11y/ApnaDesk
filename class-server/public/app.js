@@ -4,8 +4,19 @@ const { Track, RoomEvent } = LK;
 const $ = (id) => document.getElementById(id);
 const show = (id, on) => { $(id).hidden = !on; };
 const params = new URLSearchParams(location.hash.slice(1));
+const HOP = Number(/^r(\d+)\.localhost$/.exec(location.hostname)?.[1] || 0);
+const hopUrl = (n, p) => `http://r${n}.localhost:${location.port}/#${p}`;
+// See askAgain() below: this PC may have to use another local name.
+let moving = false;
+if (!HOP) {
+  let n = Number(params.get('hop') || 0);
+  try { if (n) localStorage.setItem('hop', n); else n = Number(localStorage.getItem('hop') || 0); } catch { /* not important */ }
+  if (n > 0 && n < 1000) { moving = true; params.delete('hop'); location.replace(hopUrl(n, params)); }
+}
 history.replaceState(null, '', '/'); // the ticket must not stay in the address
-const isHost = params.get('role') === 'host';
+const saved = (() => { try { return JSON.parse(sessionStorage.getItem('class') || 'null') || {}; } catch { return {}; } })();
+const isHost = (params.get('role') || saved.role) === 'host';
+const APP_VERSION = params.get('app') || saved.app || '';
 
 let session = '', me = '', room = null, hostPid = '', timer = 0, known = new Set(), busy = false, closing = false, changes = 0;
 let people = new Map(); // host only: pid -> { name, id }
@@ -20,11 +31,33 @@ function toast(text, ms = 6000) {
   $('toast').textContent = text; show('toast', true);
   clearTimeout(toastTimer); toastTimer = setTimeout(() => show('toast', false), ms);
 }
+// Every problem stays on the screen until it is solved, and the server owner can see it too.
+function report(step, text) { if (session) call('report', { step, text }).catch(() => {}); }
+function failed(step, e) {
+  console.error(step, e);
+  report(step, `${e?.name || 'Error'}: ${e?.message || e}`);
+}
+window.addEventListener('error', (e) => { failed('page', e.error || e.message); toast(`Something went wrong: ${e.message}`, 12000); });
+window.addEventListener('unhandledrejection', (e) => { failed('page', e.reason); toast(`Something went wrong: ${e.reason?.message || e.reason}`, 12000); });
+
+const STEPS = { server: 'Class server reached', signed: 'Signed in with your ApnaDesk ID', service: 'Sound and video service ready', created: 'Class created', media: 'Sound and screen connected' };
+const steps = new Map();
+function step(id, state, note = '') { // state: doing | ok | bad
+  steps.set(id, { state, note });
+  const words = { doing: 'working', ok: 'done', bad: 'failed' };
+  $('steps').replaceChildren(...Object.keys(STEPS).filter((k) => steps.has(k) && (isHost || k !== 'created')).map((k) => {
+    const v = steps.get(k);
+    return el('li', { className: v.state }, el('span', { className: 'mark', textContent: words[v.state] }), STEPS[k], ...(v.note ? [el('small', { textContent: v.note })] : []));
+  }));
+  show('steps', steps.size > 0);
+}
+function formProblem(text) { $('form-msg').textContent = text; show('form-msg', !!text); }
+
 async function call(name, data = {}) {
   let r;
   try {
     r = await fetch(`/api/${name}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-class-session': session }, body: JSON.stringify(data) });
-  } catch { throw new Error('No connection to the class server. Check your internet.'); }
+  } catch { throw new Error('No connection to the class server. Check your internet. If ApnaDesk was closed or updated, open Live Class again.'); }
   const o = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(o.error || 'Something went wrong.'); e.status = r.status; throw e; }
   return o;
@@ -53,15 +86,56 @@ const KINDS = { audioinput: 'microphone', audiooutput: 'speaker', videoinput: 'c
 const chosen = { audioinput: store.get('audioinput'), audiooutput: store.get('audiooutput'), videoinput: store.get('videoinput') };
 let list = [], micStream = null, camStream = null, meterStop = null;
 
-function explain(e, what) {
-  switch (e?.name) {
-    case 'NotAllowedError': return `Windows or the browser is blocking the ${what}. Open Windows Settings > Privacy & security > ${what === 'camera' ? 'Camera' : 'Microphone'}, turn on access for desktop apps, then open Live Class again.`;
-    case 'NotFoundError': return `No ${what} was found. Connect one and it will appear here.`;
-    case 'NotReadableError': return `The ${what} is being used by another program. Close that program, then choose the ${what} again.`;
-    default: return `The ${what} did not start. Choose another one from the list.`;
+const HOWTO = {
+  microphone: 'Windows Settings > Privacy & security > Microphone: turn on "Microphone access" and "Let desktop apps access your microphone".',
+  camera: 'Windows Settings > Privacy & security > Camera: turn on "Camera access" and "Let desktop apps access your camera".',
+};
+async function explain(e, what) {
+  if (e?.name === 'NotAllowedError') {
+    if (/system/i.test(e.message)) return { text: `Windows is blocking the ${what}. Open ${HOWTO[what]} Then press "Try again".`, windows: true, button: 'Try again' };
+    const state = await navigator.permissions.query({ name: what }).then((x) => x.state, () => 'denied');
+    if (state === 'prompt') return { text: `The ${what} question was closed without an answer. Press "Ask again", then choose Allow.`, button: 'Ask again' };
+    return { text: `The ${what} was blocked in this window. Press "Ask again" and choose Allow.`, button: 'Ask again', hop: true };
+  }
+  const text = e?.name === 'NotFoundError' ? `No ${what} was found. Connect one and press "Try again".`
+    : e?.name === 'NotReadableError' ? `The ${what} is being used by another program, or Windows cannot open it. Close that program, then press "Try again".`
+    : `The ${what} did not start. Choose another one from the list, or press "Try again".`;
+  return { text, button: 'Try again' };
+}
+const trouble = new Map(); // microphone | camera -> what explain() returned
+function drawTrouble() {
+  for (const box of document.querySelectorAll('.trouble')) {
+    box.replaceChildren(...[...trouble].map(([what, t]) => el('div', { className: 'problem' }, el('p', { textContent: t.text }),
+      el('div', { className: 'row' }, el('button', { type: 'button', textContent: t.button, onclick: act(() => askAgain(what)) }),
+        ...(t.windows ? [el('a', { href: `ms-settings:privacy-${what === 'camera' ? 'webcam' : 'microphone'}`, textContent: `Open Windows ${what} settings` })] : []),
+        ...(what === 'camera' ? [el('button', { type: 'button', className: 'plain', textContent: 'Continue without camera', onclick: () => fine('camera') })] : [])))));
+    box.hidden = !trouble.size;
   }
 }
-function problem(text) { $('dev-msg').textContent = text; show('dev-msg', !!text); if (text && room) toast(text, 10000); }
+async function problem(e, what) {
+  failed(what, e);
+  trouble.set(what, await explain(e, what));
+  drawTrouble();
+}
+function fine(what) { if (trouble.delete(what)) drawTrouble(); }
+
+// After "Block", a browser never asks again for the same address. The next local
+// name (r1.localhost, r2.localhost...) is a new address for it, on the same PC, so
+// the question appears again. The class goes on: we carry our session across.
+async function askAgain(what) {
+  if (trouble.get(what)?.hop) {
+    const p = new URLSearchParams({ hop: HOP + 1, role: isHost ? 'host' : 'student', session, me, app: APP_VERSION, want: what,
+      name: formOf().name.value, host: $('join-form').host.value, title: $('host-form').elements.title.value });
+    moving = closing = true;
+    await room?.disconnect().catch(() => {});
+    if (HOP) location.replace(`http://127.0.0.1:${location.port}/#${p}`); // it remembers the new name
+    else { store.set('hop', 1); p.delete('hop'); location.replace(hopUrl(1, p)); }
+    return;
+  }
+  if (room) return turnOn(what === 'camera' ? 'Camera' : 'Microphone', true);
+  if (what === 'camera') { $('use-cam').checked = true; await startCamPreview(); } else await startMicPreview();
+  await refreshDevices();
+}
 const has = (kind, id) => list.some((d) => d.kind === kind && d.deviceId === id);
 const pick = (kind) => (has(kind, chosen[kind]) ? chosen[kind] : 'default');
 async function refreshDevices() {
@@ -82,8 +156,8 @@ async function startMicPreview() {
   meterStop?.(); stopStream(micStream); micStream = null;
   try {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: want('audioinput') });
-  } catch (e) { problem(explain(e, 'microphone')); return; }
-  problem('');
+  } catch (e) { await problem(e, 'microphone'); return; }
+  fine('microphone');
   const ctx = new AudioContext(), an = ctx.createAnalyser(), buf = new Uint8Array(an.fftSize = 512);
   ctx.createMediaStreamSource(micStream).connect(an);
   const t = setInterval(() => {
@@ -100,15 +174,16 @@ async function startCamPreview() {
   try {
     camStream = await navigator.mediaDevices.getUserMedia({ video: { ...want('videoinput'), width: 640, height: 360 } });
     $('preview').srcObject = camStream;
+    fine('camera');
     await refreshDevices();
-  } catch (e) { $('use-cam').checked = false; show('cam-row', false); show('preview', false); problem(explain(e, 'camera')); }
+  } catch (e) { $('use-cam').checked = false; show('cam-row', false); show('preview', false); await problem(e, 'camera'); }
 }
 function stopPreview() { meterStop?.(); stopStream(micStream); stopStream(camStream); micStream = camStream = null; $('preview').srcObject = null; }
 
 async function useDevice(kind, id) {
   if (room) {
     try { await room.switchActiveDevice(kind, id || 'default'); }
-    catch (e) { problem(explain(e, KINDS[kind])); }
+    catch (e) { if (kind === 'audiooutput') toast('That speaker could not be used. Choose another one.'); else await problem(e, KINDS[kind]); }
   } else if (kind === 'audioinput') await startMicPreview();
   else if (kind === 'videoinput') await startCamPreview();
 }
@@ -125,7 +200,7 @@ navigator.mediaDevices.addEventListener('devicechange', () => {
     for (const kind of Object.keys(KINDS)) {
       const items = list.filter((d) => d.kind === kind);
       if (items.map((d) => d.label).join() === before[kind].all) continue;
-      if (!items.length) { problem(`The ${KINDS[kind]} was disconnected and no other one was found.`); continue; }
+      if (!items.length) { toast(`The ${KINDS[kind]} was disconnected and no other one was found.`, 12000); continue; }
       const cameraIdle = kind === 'videoinput' && !(room ? room.localParticipant.isCameraEnabled : $('use-cam').checked);
       if (cameraIdle) continue;
       await useDevice(kind, pick(kind));
@@ -142,6 +217,7 @@ function lobby(part) {
   for (const id of ['host-form', 'join-form', 'waiting', 'over']) show(id, id === part);
   show('lobby', true); show('room', false);
 }
+const formOf = () => $(isHost ? 'host-form' : 'join-form').elements;
 const homeForm = () => (isHost ? 'host-form' : 'join-form');
 async function finish(text) {
   clearInterval(timer); timer = 0;
@@ -154,22 +230,43 @@ async function finish(text) {
 }
 $('again').addEventListener('click', async () => { lobby(homeForm()); await startMicPreview(); await startCamPreview(); });
 
-$('host-form').addEventListener('submit', act(async (ev) => {
-  const f = new FormData(ev.target);
-  store.set('name', f.get('name'));
-  const r = await call('host/start', { name: f.get('name'), title: f.get('title') });
+// Runs a form. The button shows that it is working, and a failure stays on the screen.
+const submit = (id, word, fn) => $(id).addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const b = $(id).querySelector('button'), text = b.textContent;
+  formProblem('');
+  if (!$(id).elements.name.value.trim()) { formProblem('Enter your name first.'); $(id).elements.name.focus(); return; }
+  b.disabled = true; b.textContent = word;
+  try { await fn($(id).elements); }
+  catch (e) {
+    for (const [k, v] of steps) if (v.state !== 'ok') step(k, 'bad'); // the reason is shown once, below the button
+    formProblem(`${e.message} Then press "${text}" again.`);
+    failed(id, e);
+    if (e.status === 401) $('form-msg').textContent = e.message;
+  } finally { b.disabled = false; b.textContent = text; }
+});
+async function beginClass(r) {
   $('title').textContent = r.title;
-  await enter(r.token);
+  step('media', 'doing');
+  await enter(r);
   poll();
-}));
-$('join-form').addEventListener('submit', act(async (ev) => {
-  const f = new FormData(ev.target);
-  store.set('name', f.get('name')); store.set('host', f.get('host'));
-  const r = await call('student/join', { host: f.get('host'), name: f.get('name') });
+}
+submit('host-form', 'Starting…', async (f) => {
+  store.set('name', f.name.value);
+  await checkService();
+  step('created', 'doing'); steps.delete('media');
+  const r = await call('host/start', { name: f.name.value, title: f.title.value });
+  step('created', 'ok');
+  await beginClass(r);
+});
+submit('join-form', 'Asking…', async (f) => {
+  if (!f.host.value.trim()) throw new Error("Enter the host's ApnaDesk ID.");
+  store.set('name', f.name.value); store.set('host', f.host.value);
+  const r = await call('student/join', { host: f.host.value, name: f.name.value });
   $('title').textContent = r.title;
   $('wait-text').textContent = `${r.hostName} has been asked to let you in. Keep this window open.`;
   lobby('waiting'); poll();
-}));
+});
 $('cancel-wait').addEventListener('click', act(async () => { clearInterval(timer); timer = 0; await call('student/leave'); lobby(homeForm()); }));
 
 function poll() {
@@ -183,7 +280,7 @@ function poll() {
       const s = await call('state'); misses = 0;
       if (!timer || at !== changes) return; // answer from before the last Allow or Reject
       if (s.status === 'hosting') renderHost(s);
-      else if (s.status === 'allowed') { if (!room) { const t = await call('token'); hostPid = t.hostPid; await enter(t.token); } }
+      else if (s.status === 'allowed') { if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); } }
       else if (s.status === 'ended') await finish(s.reason);
       else if (s.status === 'rejected') await finish('The host did not let you in.');
       else if (s.status === 'removed') await finish('The host removed you from the class.');
@@ -191,14 +288,17 @@ function poll() {
       else if (s.status !== 'waiting') await finish('You left the class.');
     } catch (e) {
       if (e.status === 401 || e.status === 410) await finish(e.message);
-      else if (++misses === 5) toast(e.message);
+      else if (e.media) { step('media', 'bad'); $('wait-text').textContent = `${e.message} Trying again…`; }
+      else if (++misses % 5 === 0) toast(e.message);
     } finally { busy = false; }
   };
   timer = setInterval(tick, 2000); tick();
 }
 
 // ---- room -----------------------------------------------------------------
-async function enter(token) {
+// `media.username` opens the relay on the class server's own port. The browser uses
+// it only when LiveKit's faster ports are blocked on the way.
+async function enter({ token, media }) {
   stopPreview();
   const r = new LK.Room({
     adaptiveStream: true, dynacast: true,
@@ -220,9 +320,19 @@ async function enter(token) {
     .on(RoomEvent.Reconnecting, () => toast('Connection is weak. Reconnecting…', 15000))
     .on(RoomEvent.Reconnected, () => toast('Connected again'))
     .on(RoomEvent.AudioPlaybackStatusChanged, () => { if (!r.canPlaybackAudio) toast('Click anywhere to turn on the sound.'); })
-    .on(RoomEvent.MediaDevicesError, (e, kind) => problem(explain(e, KINDS[kind] || 'device')))
-    .on(RoomEvent.Disconnected, () => { if (room === r && !closing) rejoin(); });
-  await r.connect(location.origin.replace('http', 'ws'), token, { autoSubscribe: false });
+        .on(RoomEvent.Disconnected, () => { if (room === r && !closing) rejoin(); });
+  const slow = setTimeout(() => step('media', 'doing', 'This is taking longer than usual…'), 6000);
+  try {
+    await r.connect(location.origin.replace('http', 'ws'), token, { autoSubscribe: false, peerConnectionTimeout: 20000,
+      rtcConfig: { iceServers: [{ urls: `turn:127.0.0.1:${location.port}?transport=tcp`, ...media }], ...(window.forceRelay && { iceTransportPolicy: 'relay' }) } });
+  } catch (e) {
+    failed('media', e);
+    step('media', 'bad');
+    r.disconnect().catch(() => {});
+    if (!room) startMicPreview();
+    throw Object.assign(new Error('The class was found, but sound and screen could not connect. Check your internet or try another network.'), { media: true });
+  } finally { clearTimeout(slow); }
+  step('media', 'ok');
   room = r;
   for (const p of r.remoteParticipants.values()) for (const pub of p.trackPublications.values()) wantTrack(pub, p);
   show('lobby', false); show('room', true); show('share', isHost); show('mute-all', isHost); show('requests', false);
@@ -238,7 +348,7 @@ async function rejoin() {
   for (let i = 0; i < 20 && room === lost && timer; i++) {
     await new Promise((f) => setTimeout(f, 3000));
     if (room !== lost || !timer) return;
-    try { const t = await call('token'); $('audio').replaceChildren(); $('people').replaceChildren(); await enter(t.token); toast('Connected again'); return; }
+    try { const t = await call('token'); $('audio').replaceChildren(); $('people').replaceChildren(); await enter(t); toast('Connected again'); return; }
     catch (e) { if (e.status === 410 || e.status === 403 || e.status === 401) return; }
   }
   if (room === lost) finish('The connection was lost.');
@@ -264,8 +374,8 @@ function attach(track, pub, p) {
 }
 async function turnOn(what, on) {
   const lp = room.localParticipant;
-  try { await lp[`set${what}Enabled`](on); if (on) await refreshDevices(); }
-  catch (e) { problem(explain(e, what.toLowerCase())); }
+  try { await lp[`set${what}Enabled`](on); fine(what.toLowerCase()); if (on) await refreshDevices(); }
+  catch (e) { await problem(e, what.toLowerCase()); }
   controls();
 }
 function controls() {
@@ -360,21 +470,50 @@ function render() {
   }
 }
 
-window.addEventListener('beforeunload', (e) => { if (isHost && room) e.preventDefault(); });
+window.addEventListener('beforeunload', (e) => { if (isHost && room && !moving) e.preventDefault(); });
 window.addEventListener('pagehide', () => { closing = true; room?.disconnect(); });
 
 // ---- start ----------------------------------------------------------------
-(async () => {
+async function checkService() {
+  step('service', 'doing');
+  try { await call('check'); step('service', 'ok'); } catch (e) { step('service', 'bad', e.message); throw e; }
+}
+async function start() {
+  const app = $('versions').textContent;
+  if (APP_VERSION) $('versions').textContent = `ApnaDesk v${APP_VERSION} · ${app}`;
+  $('room-version').textContent = APP_VERSION ? `v${APP_VERSION}` : app;
   show('host-form', isHost); show('join-form', !isHost);
-  document.querySelectorAll('input[name=name]').forEach((i) => { i.value = store.get('name'); });
-  $('join-form').host.value = params.get('host') || store.get('host');
+  document.querySelectorAll('input[name=name]').forEach((i) => { i.value = params.get('name') || store.get('name'); });
+  $('join-form').elements.host.value = params.get('host') || store.get('host');
+  $('host-form').elements.title.value = params.get('title') || '';
+  let now = { status: 'none' };
   try {
-    const t = Object.fromEntries(['id', 'pk', 'sig', 'nonce'].map((k) => [k, params.get(k)]));
-    if (!t.nonce) throw new Error('Open Live Class from the ApnaDesk app.');
-    const r = await call('login', t);
-    session = r.session; me = r.id.replace(/(\d)(?=(\d{3})+$)/g, '$1 ');
+    session = params.get('session') || (params.get('nonce') ? '' : saved.session) || '';
+    step('server', 'doing');
+    if (session) { // the page was reloaded, or moved to ask for the microphone again
+      me = params.get('me') || saved.me || '';
+      now = await call('state');
+    } else {
+      const t = Object.fromEntries(['id', 'pk', 'sig', 'nonce'].map((k) => [k, params.get(k)]));
+      if (!t.nonce) throw new Error('Open Live Class from the ApnaDesk app.');
+      const r = await call('login', t);
+      session = r.session; me = r.id.replace(/(\d)(?=(\d{3})+$)/g, '$1 ');
+    }
+    step('server', 'ok'); step('signed', 'ok');
+    try { sessionStorage.setItem('class', JSON.stringify({ session, me, role: isHost ? 'host' : 'student', app: APP_VERSION })); } catch { /* not important */ }
     $('myid').textContent = `Your ApnaDesk ID: ${me}`;
-  } catch (e) { $('over-text').textContent = e.message; lobby('over'); $('again').hidden = true; $('myid').textContent = ''; return; }
+  } catch (e) {
+    if (e.status) { step('server', 'ok'); step('signed', 'bad'); } else step('server', 'bad');
+    $('over-text').textContent = e.message; lobby('over'); $('again').hidden = true; $('myid').textContent = '';
+    return;
+  }
+  checkService().catch(() => {}); // the reason is shown in the list
+  if (now.status === 'hosting' || now.status === 'allowed') {
+    try { const t = await call('token'); hostPid = t.hostPid || ''; await beginClass(t); if (params.get('want') === 'camera') await turnOn('Camera', true); return; }
+    catch (e) { formProblem(e.message); }
+  } else if (now.status === 'waiting') { $('wait-text').textContent = `${now.hostName} has been asked to let you in. Keep this window open.`; lobby('waiting'); poll(); }
   await startMicPreview();
+  if (params.get('want') === 'camera') { $('use-cam').checked = true; await startCamPreview(); }
   await refreshDevices();
-})();
+}
+if (!moving) start();
