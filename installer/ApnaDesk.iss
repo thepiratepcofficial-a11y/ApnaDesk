@@ -81,10 +81,6 @@ Filename: "{sys}\sc.exe"; Parameters: "stop ApnaDesk"; Flags: runhidden waitunti
 Filename: "{sys}\sc.exe"; Parameters: "delete ApnaDesk"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServiceFallback"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ApnaDesk Service"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFirewall"
 
-[UninstallDelete]
-; The list of saved technicians must not come back with a later install.
-Type: files; Name: "{win}\ServiceProfiles\LocalService\AppData\Roaming\ApnaDesk\config\apnadesk-access.*"
-
 [Code]
 var
   Blocked: Boolean;
@@ -171,6 +167,25 @@ begin
   else
     SuppressibleMsgBox('ApnaDesk was copied, but its service did not start (code ' + IntToStr(Code) + ').' + #13#10#13#10 +
       'Restart the PC and run this setup again. If it happens again, send this code to your technician.', mbError, MB_OK, IDOK);
+end;
+
+// An upgrade never comes here. Somebody who removes the old version by hand first
+// would lose the saved technicians, so ask. Without an answer they are deleted:
+// access must not come back by itself with a later install.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  List: String;
+  Text: AnsiString;
+begin
+  if CurUninstallStep <> usPostUninstall then Exit;
+  List := ExpandConstant('{win}\ServiceProfiles\LocalService\AppData\Roaming\ApnaDesk\config\apnadesk-access');
+  if LoadStringFromFile(List + '.json', Text) and (Pos('"key"', String(Text)) > 0) and
+     (SuppressibleMsgBox('This PC has saved technicians, who can connect without asking.' + #13#10#13#10 +
+      'Keep them for when you install ApnaDesk again? Choose No if you are not sure.',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then Exit;
+  DeleteFile(List + '.json');
+  DeleteFile(List + '.part');
+  DeleteFile(List + '.log');
 end;
 
 function CanLaunch: Boolean;
