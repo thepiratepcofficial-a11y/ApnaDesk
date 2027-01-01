@@ -141,6 +141,8 @@ PATCHES = [
      "#[cfg(windows)]\n"
      "mod apnadesk_trust_store;\n"
      "#[cfg(windows)]\nmod live_class;\n"
+     "#[cfg(windows)]\nmod apnadesk_net;\n"
+     "#[cfg(windows)]\nmod apnadesk_service;\n"
      "mod kcp_stream;",
      1, "Register the voice and Live Class modules"),
     ("src/server/audio_service.rs",
@@ -1156,8 +1158,8 @@ pub fn is_store_app() -> bool {
      1, "Sidebar: width"),
     ("flutter/lib/desktop/pages/desktop_home_page.dart",
      "import 'package:flutter/material.dart';\n",
-     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_sidebar.dart';\n",
-     1, "Sidebar: import"),
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_home.dart';\n",
+     1, "Main window: import"),
     ("flutter/lib/consts.dart",
      "const Size kConnectionManagerWindowSizeClosedChat = Size(300, 490);\n"
      "const Size kConnectionManagerWindowSizeOpenChat = Size(700, 490);",
@@ -1661,12 +1663,15 @@ fn apnadesk_ring() {
                         last_click""",
      """                            return;
                         }
-                        // During a session this opens its window, with Disconnect.
-                        if sessions == 0 || !crate::apnadesk_windows::open_session_window() {
+                        // Open, or back to the icon when it is open already. During a
+                        // session this is its own window, with Disconnect.
+                        if !(sessions > 0 && crate::apnadesk_windows::toggle_session_window())
+                            && !crate::apnadesk_windows::close_main_window()
+                        {
                             open_func();
                         }
                         last_click""",
-     1, "Tray: a click opens the session window"),
+     1, "Tray: a click opens and closes the window"),
     ("src/tray.rs",
      """                Data::ControlledSessionCount(count) => {
                     _tray_icon""",
@@ -1762,6 +1767,661 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         && get_modified_time(&path) < get_exe_time()
     {""",
      1, "Upgrade: keep the device key"),
+    # ---- service and network look after themselves -------------------------------
+    # apnadesk-assets/src/apnadesk_service.rs and apnadesk_net.rs
+    ("src/platform/windows.rs",
+     """        log::error!("run_service failed: {}", e);
+""",
+     """        crate::apnadesk_service::failed(&format!("{e:#}"));
+""",
+     1, "Service: a failure ends the process, so Windows starts it again"),
+    ("src/platform/windows.rs",
+     """            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    };
+
+    // Register system service event handler""",
+     """            // ApnaDesk: only for the log, which already has the event.
+            ServiceControl::PowerEvent(_) => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    };
+
+    // Register system service event handler""",
+     1, "Service: log sleep and wake"),
+    ("src/platform/windows.rs",
+     "        controls_accepted: ServiceControlAccept::STOP,",
+     "        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::POWER_EVENT,",
+     1, "Service: hear sleep and wake"),
+    ("src/platform/windows.rs",
+     """    status_handle.set_service_status(next_status)?;
+
+    let mut session_id = unsafe { get_current_session(share_rdp()) };
+""",
+     """    status_handle.set_service_status(next_status)?;
+    crate::apnadesk_service::prepare();
+
+    let mut session_id = unsafe { get_current_session(share_rdp()) };
+""",
+     1, "Service: restart rules"),
+    ("src/platform/windows.rs",
+     """    let mut stored_usid = None;
+    loop {
+""",
+     """    let mut stored_usid = None;
+    let mut deaf = 0;
+    loop {
+        crate::apnadesk_service::round();
+""",
+     1, "Service: watch its main loop"),
+    ("src/platform/windows.rs",
+     """                    }
+                }
+                _ => {}
+            },
+            Err(_) => {
+                // timeout
+                unsafe {
+""",
+     """                    }
+                }
+                // ApnaDesk: the line for commands is broken. Left alone, this loop would spin
+                // here and never look after the background process again.
+                _ => {
+                    deaf += 1;
+                    log::error!("The service does not hear commands ({deaf})");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if deaf > 5 {
+                        bail!("the service does not hear commands");
+                    }
+                }
+            },
+            Err(_) => {
+                deaf = 0;
+                if !h_process.is_null() && crate::apnadesk_service::worker_hangs().await {
+                    unsafe { crate::apnadesk_service::end(h_process as _) };
+                }
+                // timeout
+                unsafe {
+""",
+     1, "Service: replace a background process that hangs"),
+    ("src/platform/windows.rs",
+     """    run_after_run_cmds(false);
+    std::process::exit(0);
+}
+
+/// Calculate""",
+     """    // ApnaDesk: the installer opens the window after "Finish", if its box is ticked, and
+    // starts the icon at the clock as the normal user. Nothing may open before that.
+    if !std::env::args().any(|a| a == "--install-service") {
+        run_after_run_cmds(false);
+    }
+    std::process::exit(0);
+}
+
+/// Calculate""",
+     1, "Installer: no window before Finish"),
+    ("src/rendezvous_mediator.rs",
+     """impl RendezvousMediator {
+    pub fn restart() {
+""",
+     """impl RendezvousMediator {
+    #[cfg(windows)]
+    fn apnadesk_watch() {
+        crate::apnadesk_net::start(crate::apnadesk_net::Hooks {
+            stopped: || config::option2bool("stop-service", &Config::get_option("stop-service")),
+            // True from the request until the registration really begins again.
+            pending: || MANUAL_RESTARTED.load(Ordering::SeqCst),
+            restart: Self::restart,
+            replace: || {
+                // Only where the service starts a new one, and never during a session.
+                if crate::is_server() && crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
+                    log::logger().flush();
+                    std::process::exit(1);
+                }
+            },
+        });
+    }
+
+    pub fn restart() {
+""",
+     1, "ID server: restart helpers"),
+    ("src/rendezvous_mediator.rs",
+     """        *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        loop {
+""",
+     """        *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        #[cfg(windows)]
+        Self::apnadesk_watch();
+        loop {
+""",
+     1, "ID server: watch sleep, network and silence"),
+    ("src/ui_interface.rs",
+     """async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc::Data>) {
+""",
+     """async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc::Data>) {
+    #[cfg(windows)]
+    if !crate::common::is_cm() {
+        crate::apnadesk_service::look_after();
+    }
+""",
+     1, "App: start a stopped service"),
+    ("src/tray.rs",
+     "    allow_err!(make_tray());\n",
+     "    #[cfg(windows)]\n    crate::apnadesk_service::look_after();\n    allow_err!(make_tray());\n",
+     1, "Tray: start a stopped service"),
+    ("src/ui_interface.rs",
+     """            let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));
+            loop {
+                tokio::select! {
+                    res = c.next() => {
+                        match res {
+""",
+     """            let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));
+            #[cfg(windows)]
+            let mut line = crate::apnadesk_service::Line::default();
+            loop {
+                tokio::select! {
+                    res = c.next() => {
+                        #[cfg(windows)]
+                        if matches!(res, Ok(Some(_))) {
+                            line.heard();
+                        }
+                        match res {
+""",
+     1, "App: hear the background process"),
+    ("src/ui_interface.rs",
+     """                    _ = timer.tick() => {
+                        c.send(&ipc::Data::OnlineStatus(None)).await.ok();
+""",
+     """                    _ = timer.tick() => {
+                        #[cfg(windows)]
+                        if line.dead() {
+                            log::warn!("No answer from the background process, connecting to it again");
+                            break;
+                        }
+                        c.send(&ipc::Data::OnlineStatus(None)).await.ok();
+""",
+     1, "App: never show an old state"),
+    ("src/lang/en.rs",
+     '("connecting_status", "Connecting to the RustDesk network..."),',
+     '("connecting_status", "Connecting to the ApnaDesk network..."),',
+     1, "Status text: connecting"),
+    ("src/lang/en.rs",
+     '("not_ready_status", "Not ready. Please check your connection"),',
+     '("not_ready_status", "Not connected. ApnaDesk keeps trying by itself."),',
+     1, "Status text: not connected"),
+    ("src/server/connection.rs",
+     "                            wakelock = Some(get_wakelock(display));\n",
+     "                            wakelock = Some(get_wakelock(display));\n"
+     "                            #[cfg(windows)]\n"
+     "                            if display {\n"
+     "                                crate::apnadesk_service::wake_screen();\n"
+     "                            }\n",
+     1, "Session: switch the client's screen on"),
+    # ---- new look: colours and font ------------------------------------------------
+    # The widgets are in apnadesk-assets/dart/apnadesk_theme.dart and apnadesk_home.dart
+    ("flutter/lib/common.dart",
+     "  static const Color grayBg = Color(0xFFEFEFF2);\n"
+     "  static const Color accent = Color(0xFF0071FF);\n"
+     "  static const Color accent50 = Color(0x770071FF);\n"
+     "  static const Color accent80 = Color(0xAA0071FF);\n",
+     "  static const Color grayBg = Color(0xFFEEF2F7);\n"
+     "  static const Color accent = Color(0xFF2F6BEB);\n"
+     "  static const Color accent50 = Color(0x772F6BEB);\n"
+     "  static const Color accent80 = Color(0xAA2F6BEB);\n",
+     1, "Look: blue and grey"),
+    ("flutter/lib/common.dart", "Color(0xFF18191E)", "Color(0xFF0E1524)", 2,
+     "Look: dark background"),
+    ("flutter/lib/common.dart", "Color(0xFF24252B)", "Color(0xFF172033)", 5,
+     "Look: dark panels"),
+    ("flutter/lib/common.dart",
+     "    brightness: Brightness.light,\n    hoverColor: Color.fromARGB(255, 224, 224, 224),",
+     "    brightness: Brightness.light,\n    fontFamily: 'PublicSans',\n    hoverColor: Color(0xFFE3EBFC),",
+     1, "Look: light theme"),
+    ("flutter/lib/common.dart",
+     "    brightness: Brightness.dark,\n    hoverColor: Color.fromARGB(255, 45, 46, 53),",
+     "    brightness: Brightness.dark,\n    fontFamily: 'PublicSans',\n    hoverColor: Color(0xFF213357),",
+     1, "Look: dark theme"),
+    ("flutter/lib/common.dart",
+     "        primary: Colors.blue, secondary: accent, background: grayBg),",
+     "        primary: accent, secondary: accent, background: grayBg),",
+     1, "Look: one blue (light)"),
+    ("flutter/lib/common.dart",
+     "      primary: Colors.blue,\n      secondary: accent,",
+     "      primary: accent,\n      secondary: accent,",
+     1, "Look: one blue (dark)"),
+    ("flutter/pubspec.yaml",
+     "  fonts:\n    - family: GestureIcons\n",
+     "  fonts:\n"
+     "    - family: PublicSans\n"
+     "      fonts:\n"
+     "        - asset: assets/PublicSans-400.ttf\n"
+     "        - asset: assets/PublicSans-500.ttf\n"
+     "          weight: 500\n"
+     "        - asset: assets/PublicSans-600.ttf\n"
+     "          weight: 600\n"
+     "        - asset: assets/PublicSans-700.ttf\n"
+     "          weight: 700\n"
+     "    - family: GestureIcons\n",
+     1, "Look: font"),
+    ("flutter/windows/runner/main.cpp",
+     "  Win32Window::Size size(800u, 600u);",
+     "  Win32Window::Size size(1100u, 700u);",
+     1, "Main window: size at the first start"),
+    # ---- new look: main window -------------------------------------------------------
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     """        child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        buildLeftPane(context),
+        if (!isIncomingOnly) const VerticalDivider(width: 1),
+        if (!isIncomingOnly) Expanded(child: buildRightPane(context)),
+      ],
+    ));""",
+     """        child: isIncomingOnly
+            ? buildLeftPane(context)
+            : ApnaShell(
+                notice:
+                    Obx(() => buildHelpCards(stateGlobal.updateUrl.value))));""",
+     1, "Main window: menu and pages"),
+    ("flutter/lib/desktop/pages/desktop_home_page.dart",
+     "                  Color.fromARGB(255, 226, 66, 188),\n"
+     "                  Color.fromARGB(255, 244, 114, 124),",
+     "                  Color(0xFF0F1A30),\n"
+     "                  Color(0xFF1D55D8),",
+     1, "Main window: colour of messages"),
+    ("flutter/lib/desktop/pages/desktop_tab_page.dart",
+     "      {SettingsTabKey initialPage = SettingsTabKey.general}) {\n    try {",
+     "      {SettingsTabKey initialPage = SettingsTabKey.general}) {\n"
+     "    if (!bind.isIncomingOnly()) {\n"
+     "      openApnaSettings(initialPage);\n"
+     "      return;\n"
+     "    }\n"
+     "    try {",
+     1, "Settings: a page of the main window"),
+    ("flutter/lib/desktop/pages/desktop_tab_page.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_home.dart';\n",
+     1, "Settings: import"),
+    ("flutter/lib/desktop/pages/desktop_tab_page.dart",
+     "                offstage: bind.isIncomingOnly() || bind.isDisableSettings(),",
+     "                offstage: true, // ApnaDesk: Settings is in the menu",
+     1, "Title bar: no second way to Settings"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\n"
+     "import 'package:flutter_hbb/desktop/widgets/apnadesk_home.dart';\n"
+     "import 'package:flutter_hbb/desktop/widgets/apnadesk_theme.dart';\n",
+     1, "Remote support page: import"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     """      width: 320 + 20 * 2,
+      padding: const EdgeInsets.fromLTRB(20, 24, 20, 22),
+      decoration: BoxDecoration(
+          borderRadius: const BorderRadius.all(Radius.circular(13)),
+          border: Border.all(color: Theme.of(context).colorScheme.background)),
+      child: Ink(
+        child: Column(
+          children: [
+            getConnectionPageTitle(context, false).marginOnly(bottom: 15),
+""",
+     """      padding: const EdgeInsets.fromLTRB(22, 16, 22, 16),
+      decoration: apnaPanel(ApnaColors.of(context)),
+      child: Ink(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Help on another PC',
+                    style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: ApnaColors.of(context).ink))
+                .marginOnly(bottom: 10),
+""",
+     1, "Remote support page: box for the other PC's ID"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     "                            fontFamily: 'WorkSans',\n"
+     "                            fontSize: 22,\n",
+     "                            fontSize: 18,\n",
+     1, "Remote support page: ID field"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     """                )),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 13.0),
+              child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                SizedBox(
+                  height: 28.0,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      onConnect();
+                    },
+                    child: Text(translate("Connect")),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  height: 28.0,
+                  width: 28.0,
+                  decoration: BoxDecoration(
+                    border: Border.all(color: Theme.of(context).dividerColor),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+""",
+     """                )),
+                const SizedBox(width: 10),
+                SizedBox(
+                  height: 46,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      onConnect();
+                    },
+                    child: Text(translate("Connect")),
+                  ),
+                ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 10.0),
+              child: Wrap(spacing: 8, runSpacing: 8, children: [
+                SizedBox(
+                  height: 34,
+                  child: OutlinedButton(
+                    style: apnaPlainButton(ApnaColors.of(context)),
+                    onPressed: () => onConnect(isFileTransfer: true),
+                    child: Text(translate('Transfer file')),
+                  ),
+                ),
+                Container(
+                  height: 34,
+                  width: 164,
+                  decoration: BoxDecoration(
+                    border:
+                        Border.all(color: ApnaColors.of(context).edge),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+""",
+     1, "Remote support page: Connect beside the ID, other ways below"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     """                              child: _menuOpen.value
+                                  ? Transform.rotate(
+                                      angle: pi,
+                                      child: Icon(IconFont.more, size: 14),
+                                    )
+                                  : Icon(IconFont.more, size: 14),
+""",
+     """                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Text('More ways to connect',
+                                      style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600)),
+                                  Icon(
+                                      _menuOpen.value
+                                          ? Icons.arrow_drop_up
+                                          : Icons.arrow_drop_down,
+                                      size: 18),
+                                ],
+                              ),
+""",
+     1, "Remote support page: words instead of dots"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     """    return Container(
+        constraints: const BoxConstraints(maxWidth: 600), child: w);
+""",
+     "    return w;\n",
+     1, "Remote support page: full width"),
+    # ---- new look: the list of PCs -----------------------------------------------------
+    ("flutter/lib/common/widgets/peer_card.dart",
+     "final peerCardUiType = PeerUiType.grid.obs;",
+     "final peerCardUiType = PeerUiType.list.obs;",
+     1, "PC list: rows unless the user chose cards"),
+    ("flutter/lib/common/widgets/peer_card.dart",
+     "import 'package:flutter/material.dart';\n",
+     "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_home.dart';\n",
+     1, "PC list: import"),
+    ("flutter/lib/common/widgets/peer_card.dart",
+     """    final showNote = _showNote(peer);
+
+    return Row(
+      mainAxisSize: MainAxisSize.max,
+""",
+     """    final showNote = _showNote(peer);
+
+    if (isDesktop && !isPortrait && peerCardUiType.value == PeerUiType.list) {
+      return ApnaPeerRow(
+        peer: peer,
+        user: name,
+        note: showNote ? peer.note : '',
+        more: checkBoxOrActionMoreLandscape(peer, isTile: true),
+        onConnect: () => widget.connect(context, peer.id),
+      );
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.max,
+""",
+     1, "PC list: one row for each PC"),
+    ("flutter/lib/common/widgets/peers_view.dart",
+     "                      ? Container(height: 45, child: visibilityChild)",
+     "                      ? Container(height: 60, child: visibilityChild)",
+     1, "PC list: height of a row"),
+    ("flutter/lib/common/widgets/peers_view.dart",
+     """                          return buildOnePeer(peers[index], false).marginOnly(
+                              right: space,
+                              top: index == 0 ? 0 : space / 2,
+                              bottom: space / 2);
+""",
+     """                          return buildOnePeer(peers[index], false)
+                              .marginOnly(right: space);
+""",
+     1, "PC list: no gaps"),
+    ("flutter/lib/common/widgets/peer_tab_page.dart",
+     """                        child: Icon(model.tabIcon(t), color: color)
+                            .paddingSymmetric(horizontal: 4),
+""",
+     """                        // ApnaDesk: words, where there is room for them.
+                        child: isDesktop && !stateGlobal.isPortrait.value
+                            ? Center(
+                                child: Text(model.tabTooltip(t),
+                                        style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: selected
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: color))
+                                    .paddingSymmetric(horizontal: 8))
+                            : Icon(model.tabIcon(t), color: color)
+                                .paddingSymmetric(horizontal: 4),
+""",
+     1, "PC list: names of the tabs"),
+    ("flutter/lib/common/widgets/peer_tab_page.dart",
+     "              height: 32,\n              child: Container(\n                padding: stateGlobal.isPortrait.isTrue",
+     "              height: 36,\n              child: Container(\n                padding: stateGlobal.isPortrait.isTrue",
+     1, "PC list: height of the tabs"),
+    # ---- new look: session window --------------------------------------------------------
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "            Color(0xff00bfe1),\n            Color(0xff0071ff),\n",
+     "            Color(0xFF0F1A30),\n            Color(0xFF0F1A30),\n",
+     1, "Session window: colour of the head"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "          size: 70,\n          borderRadius: 15,\n",
+     "          size: 48,\n          borderRadius: 24,\n",
+     1, "Session window: picture"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "      width: 70,\n      height: 70,\n      alignment: Alignment.center,\n"
+     "      decoration: BoxDecoration(\n        color: str2color(client.name),\n"
+     "        borderRadius: BorderRadius.circular(15.0),\n",
+     "      width: 48,\n      height: 48,\n      alignment: Alignment.center,\n"
+     "      decoration: BoxDecoration(\n        color: const Color(0xFF2F6BEB),\n"
+     "        borderRadius: BorderRadius.circular(24.0),\n",
+     1, "Session window: first letter"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "          fontSize: 55,\n",
+     "          fontSize: 22,\n",
+     1, "Session window: size of the letter"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     '                    "(${client.peerId})",\n',
+     '                    "ID ${client.peerId}",\n',
+     1, "Session window: ID"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     '''                          : "${translate("Request access to your device")}...",''',
+     '''                          : "Wants to connect to this PC",''',
+     1, "Session window: clear question"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """      waitDuration: Duration.zero,
+      child: Container(
+        decoration: BoxDecoration(
+          color: enabled
+              ? (canModify ? MyTheme.accent : MyTheme.accent.withOpacity(0.6))
+              : Colors.grey[700],
+          borderRadius: BorderRadius.circular(10.0),
+        ),
+        padding: EdgeInsets.all(8.0),
+        child: InkWell(
+""",
+     """      waitDuration: const Duration(seconds: 1),
+      child: SizedBox(
+        height: 34,
+        child: InkWell(
+""",
+     1, "Session window: permissions as a list"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """          child: Column(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              Expanded(
+                child: Icon(
+                  iconData,
+                  color: Colors.white,
+                ),
+              ),
+            ],
+          ),
+""",
+     """          child: Row(
+            children: [
+              Icon(iconData, size: 18),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(apnaPermission(tooltipText),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13)),
+              ),
+              Icon(
+                enabled ? Icons.check_box : Icons.check_box_outline_blank,
+                size: 20,
+                color: enabled && canModify ? MyTheme.accent : Colors.grey,
+              ),
+            ],
+          ),
+""",
+     1, "Session window: one line for each permission"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "      height: 160.0,\n      margin: EdgeInsets.all(5.0),\n      padding: EdgeInsets.all(5.0),\n",
+     "      height: 186.0,\n      margin: EdgeInsets.all(5.0),\n      padding: const EdgeInsets.fromLTRB(12, 10, 8, 4),\n",
+     1, "Session window: room for the list"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """          Text(
+            translate("Permissions"),
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            textAlign: TextAlign.center,
+          ).marginOnly(left: 4.0, bottom: 8.0),
+          Expanded(
+            child: GridView.count(
+              crossAxisCount: crossAxisCount,
+              padding: EdgeInsets.symmetric(horizontal: spacing),
+              mainAxisSpacing: spacing,
+              crossAxisSpacing: spacing,
+""",
+     """          SizedBox(
+            width: double.infinity,
+            child: Text(
+              client.authorized
+                  ? '${client.name} may'
+                  : 'If you accept, ${client.name} may',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+          ).marginOnly(bottom: 4.0),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.only(right: 6),
+""",
+     1, "Session window: title of the list"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "    final crossAxisCount = 4;\n    final spacing = 10.0;\n",
+     "",
+     1, "Session window: no grid"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "                  color: Colors.redAccent,\n                  onClick: handleDisconnect,",
+     "                  color: const Color(0xFFC42B2B),\n                  onClick: handleDisconnect,",
+     1, "Session window: Disconnect"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "    final borderRadius = BorderRadius.circular(10.0);\n    final btn = Container(\n      height: 28,\n",
+     "    final borderRadius = BorderRadius.circular(8.0);\n    final btn = Container(\n      height: 38,\n",
+     1, "Session window: larger buttons"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (showAccept)
+              Expanded(
+""",
+     """          mainAxisAlignment: MainAxisAlignment.center,
+          // Decline on the left, Accept on the right.
+          textDirection: TextDirection.rtl,
+          children: [
+            if (showAccept)
+              Expanded(
+""",
+     1, "Session window: order of the buttons"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "                onClick: handleDisconnect,\n                text: 'Cancel',\n",
+     "                onClick: handleDisconnect,\n                text: 'Decline',\n",
+     1, "Session window: Decline"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     """      children: [
+        Offstage(
+          offstage: true, // ApnaDesk: one Accept button only
+""",
+     """      children: [
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.all(4),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+              color: const Color(0xFFFDF0D8),
+              borderRadius: BorderRadius.circular(8)),
+          child: const Text('Only accept someone you know and are expecting.',
+              style: TextStyle(
+                  fontSize: 13, height: 1.35, color: Color(0xFF573600))),
+        ),
+        Offstage(
+          offstage: true, // ApnaDesk: one Accept button only
+""",
+     1, "Session window: warning before Accept"),
+    ("flutter/lib/desktop/pages/server_page.dart",
+     "const double buttonBottomMargin = 8;\n",
+     """const double buttonBottomMargin = 8;
+
+/// Short words for the list of permissions. Others keep RustDesk's text.
+String apnaPermission(String text) {
+  const words = {
+    'Enable keyboard/mouse': 'Use mouse and keyboard',
+    'Enable clipboard': 'Use the clipboard',
+    'Enable audio': 'Hear sound',
+    'Enable file copy and paste': 'Copy files',
+    'Enable remote restart': 'Restart this PC',
+    'Enable recording session': 'Record the session',
+  };
+  return words[text] ?? text;
+}
+""",
+     1, "Session window: short words"),
 ]
 
 # (file, first line, first line AFTER the part, new text, label)
@@ -1779,11 +2439,21 @@ REGIONS = [
      "          ),\n"
      "        ),\n",
      "Client window: Answer, Mute, Devices, End call, Record"),
-    ("flutter/lib/desktop/pages/desktop_home_page.dart",
-     "      if (bind.isCustomClient())\n        Align(",
-     "      FutureBuilder<Widget>(\n",
-     "      const ApnaSidebar(),\n",
-     "Sidebar: ID, version, Live Class, Settings"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     "    final isIncomingOnly = bind.isIncomingOnly();\n    startServiceWidget() => Offstage(",
+     "  _buildConnStatusMsg() {",
+     "    return Obx(() => ApnaStatus(\n"
+     "        stopped: _svcStopped.value, status: stateGlobal.svcStatus.value));\n"
+     "  }\n\n",
+     "Status: short, at the bottom of the menu"),
+    ("flutter/lib/desktop/pages/connection_page.dart",
+     "    final isOutgoingOnly = bind.isOutgoingOnly();\n    return Column(",
+     "  /// Callback for the connect button.",
+     "    return ApnaRemoteLayout(\n"
+     "        connect: _buildRemoteIDTextField(context),\n"
+     "        peers: const PeerTabPage());\n"
+     "  }\n\n",
+     "Remote support page: layout"),
     # RustDesk's name, copyright and licence stay in About.
     ("flutter/lib/desktop/pages/desktop_setting_page.dart",
      "              InkWell(\n                  onTap: () {\n"
@@ -1798,6 +2468,7 @@ COPIES = [
     ("src/apnadesk_voice.rs", "src/apnadesk_voice.rs"),
     ("src/apnadesk_echo.rs", "src/apnadesk_echo.rs"),
     ("src/apnadesk_record.rs", "src/apnadesk_record.rs"),
+    ("src/apnadesk_record_copy.rs", "src/apnadesk_record_copy.rs"),
     ("src/apnadesk_record_state.rs", "libs/scrap/src/common/apnadesk_record_state.rs"),
     ("src/apnadesk_mkv.rs", "libs/scrap/src/common/apnadesk_mkv.rs"),
     ("src/apnadesk_record_audio.rs", "src/apnadesk_record_audio.rs"),
@@ -1805,6 +2476,8 @@ COPIES = [
     ("src/apnadesk_cursor.rs", "src/apnadesk_cursor.rs"),
     ("src/apnadesk_trust.rs", "src/apnadesk_trust.rs"),
     ("src/apnadesk_ring.rs", "src/apnadesk_ring.rs"),
+    ("src/apnadesk_net.rs", "src/apnadesk_net.rs"),
+    ("src/apnadesk_service.rs", "src/apnadesk_service.rs"),
     ("src/apnadesk_class_record.rs", "src/apnadesk_class_record.rs"),
     ("src/apnadesk_webm.rs", "src/apnadesk_webm.rs"),
     ("src/apnadesk_trust_store.rs", "src/apnadesk_trust_store.rs"),
@@ -1817,6 +2490,12 @@ COPIES = [
     ("src/apnadesk_tunnel.rs", f"{HBB}/apnadesk_tunnel.rs"),
     ("dart/apnadesk_voice.dart", "flutter/lib/desktop/widgets/apnadesk_voice.dart"),
     ("dart/apnadesk_live_class.dart", "flutter/lib/desktop/widgets/apnadesk_live_class.dart"),
+    ("dart/apnadesk_theme.dart", "flutter/lib/desktop/widgets/apnadesk_theme.dart"),
+    ("dart/apnadesk_home.dart", "flutter/lib/desktop/widgets/apnadesk_home.dart"),
+    ("fonts/PublicSans-400.ttf", "flutter/assets/PublicSans-400.ttf"),
+    ("fonts/PublicSans-500.ttf", "flutter/assets/PublicSans-500.ttf"),
+    ("fonts/PublicSans-600.ttf", "flutter/assets/PublicSans-600.ttf"),
+    ("fonts/PublicSans-700.ttf", "flutter/assets/PublicSans-700.ttf"),
     ("apnadesk.ico", "flutter/windows/runner/resources/app_icon.ico"),
     ("apnadesk.ico", "res/icon.ico"),
     ("apnadesk.ico", "res/tray-icon.ico"),

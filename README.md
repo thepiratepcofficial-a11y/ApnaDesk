@@ -7,7 +7,8 @@ Free, open-source remote support and live classes for Windows 10 and 11 (64-bit)
 - **Out of your way.** During a session the ApnaDesk windows are minimised. The ApnaDesk icon at the clock blinks for as long as someone is connected; click it to chat, record or disconnect.
 - **Voice call and chat** during a session. A call rings until you answer or decline, with echo cancellation for people without a headset.
 - **Recording.** Both people can record the session with both voices. Files go to `Videos\ApnaDesk` (.webm or .mkv). The person being helped sees when the other side records.
-- **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute, remove, or stop the camera of anyone. There is a class chat and a raise-hand button. Only the host sees student cameras and photos. If the network drops, a student the host already allowed comes back alone. The host can record the shared screen in its full size with their own voice; students are not in it. A class never gives control of a PC.
+- **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute, remove, or stop the camera of anyone. There is a class chat and a raise-hand button. Only the host sees student cameras and photos. If the network or the shared picture drops, ApnaDesk connects it again by itself and shows the host which students see the screen. The host can record the shared screen in its full size with their own voice; students are not in it. A class never gives control of a PC.
+- **Stays reachable.** After sleep or a lost network, ApnaDesk connects again by itself, and it starts its Windows service again if it stopped. To switch it off, right-click the ApnaDesk icon at the clock and choose **Stop service**.
 - No accounts, no usage limits, no router settings.
 
 ## Download
@@ -19,6 +20,8 @@ From [Releases](https://github.com/thepiratepcofficial-a11y/ApnaDesk/releases), 
 
 Both work with each other. Each release lists the SHA-256 of its files. See also the [code signing policy](#code-signing-policy).
 
+The window: click ApnaDesk on the taskbar to minimise it or bring it back. Click its icon at the clock to open it, and again to close it. Closing the window keeps ApnaDesk running at the clock.
+
 ## Stay safe
 
 Accept a session only from someone you know and are expecting. Never accept because a stranger phoned you. Press Disconnect at any time to end a session.
@@ -29,6 +32,7 @@ Accept a session only from someone you know and are expecting. Never accept beca
 - ApnaDesk checks a secret key of the technician's own PC, not the ID, so nobody can use it by copying an ID.
 - You get a notice each time, the ApnaDesk icon at the clock blinks while they are connected, and every connection is in the log under **Saved access**.
 - After a restart, ApnaDesk starts with Windows as an icon at the clock. Saved access also reaches the Windows sign-in screen, but Windows still asks for its own password or PIN. Set one.
+- The PC must be on and online. A screen that is switched off is no problem, but a PC that sleeps or is shut down cannot be reached. To keep it reachable, open Windows Settings > System > Power and set sleep to **Never** while plugged in. Most laptops also sleep when the lid is closed.
 - It covers the screen and the permissions you left on. Terminal, camera and port forwarding always ask.
 - A person who may use your mouse and keyboard can do what you can do on your PC. No setting changes that, so choose carefully.
 - It is not available in the Microsoft Store edition.
