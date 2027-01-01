@@ -73,7 +73,8 @@ Future<String> _settle(RecordStatus done) async {
   // Another ApnaDesk window may be copying it right now.
   for (var i = 0; i < 20; i++) {
     for (final f in await collectRecordings()) {
-      if (f.startsWith('!')) return f;
+      // Also when it went to another folder than Videos.
+      if (f.startsWith('!') || _fileName(f) == _fileName(done.saved)) return f;
     }
     if (await File(mine).exists()) return mine;
     if (await File(done.saved).exists() && i > 5) return done.saved;

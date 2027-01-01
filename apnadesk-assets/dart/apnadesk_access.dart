@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/widgets/apnadesk_theme.dart';
 import 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -307,16 +308,16 @@ class _CmAccessBarState extends State<CmAccessBar> {
   }
 }
 
-/// In the main window, below the ID: who can connect, and the list.
-class SavedAccessSection extends StatefulWidget {
-  final TextStyle quiet;
-  const SavedAccessSection({Key? key, required this.quiet}) : super(key: key);
+/// On the card with this PC's ID: who can connect.
+class WhoMayConnect extends StatefulWidget {
+  final TextStyle style;
+  const WhoMayConnect({Key? key, required this.style}) : super(key: key);
 
   @override
-  State<SavedAccessSection> createState() => _SavedAccessSectionState();
+  State<WhoMayConnect> createState() => _WhoMayConnectState();
 }
 
-class _SavedAccessSectionState extends State<SavedAccessSection> {
+class _WhoMayConnectState extends State<WhoMayConnect> {
   Timer? _timer;
   AccessStatus _now = AccessStatus.none();
   bool _busy = false;
@@ -349,52 +350,33 @@ class _SavedAccessSectionState extends State<SavedAccessSection> {
   @override
   Widget build(BuildContext context) {
     final names = _now.saved.map((s) => s.name).join(' and ');
-    final now = _now.connectedNow;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        for (final s in _now.connectedNow)
+          Text('${s.name} is connected with saved access.',
+              style: widget.style.copyWith(fontWeight: FontWeight.w700)),
         Text(
             names.isEmpty
                 ? 'Give this ID to your technician. Nobody can connect until '
                     'you click Accept.'
                 : 'Give this ID to your technician. $names can connect without '
                     'asking. Everyone else needs your Accept.',
-            style: widget.quiet),
-        for (final s in now)
-          Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: Text('${s.name} is connected with saved access',
-                style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.orange)),
-          ),
-        if (isWindows)
-          TextButton.icon(
-            style: TextButton.styleFrom(
-                alignment: Alignment.centerLeft, padding: EdgeInsets.zero),
-            onPressed: () => showDialog(
-                context: context, builder: (_) => const _SavedAccessDialog()),
-            icon: const Icon(Icons.verified_user_outlined, size: 16),
-            label: Text(
-                _now.saved.isEmpty
-                    ? 'Saved access'
-                    : 'Saved access (${_now.saved.length})',
-                style: const TextStyle(fontSize: 12)),
-          ),
+            style: widget.style),
       ],
     );
   }
 }
 
-class _SavedAccessDialog extends StatefulWidget {
-  const _SavedAccessDialog({Key? key}) : super(key: key);
+/// The list of saved technicians.
+class SavedAccessPage extends StatefulWidget {
+  const SavedAccessPage({Key? key}) : super(key: key);
 
   @override
-  State<_SavedAccessDialog> createState() => _SavedAccessDialogState();
+  State<SavedAccessPage> createState() => _SavedAccessPageState();
 }
 
-class _SavedAccessDialogState extends State<_SavedAccessDialog> {
+class _SavedAccessPageState extends State<SavedAccessPage> {
   Timer? _timer;
   AccessStatus? _now;
   String _problem = '';
@@ -432,80 +414,145 @@ class _SavedAccessDialogState extends State<_SavedAccessDialog> {
     await _look();
   }
 
-  Widget _card(SavedTechnician s) => Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-        decoration: BoxDecoration(
-            border: Border.all(color: Colors.grey.withOpacity(0.5)),
-            borderRadius: BorderRadius.circular(6)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('${s.name} (ID ${s.id})${s.connected ? ', connected now' : ''}',
-              style: const TextStyle(fontWeight: FontWeight.w600)),
-          const SizedBox(height: 4),
-          Text('May ${s.may}.', style: const TextStyle(fontSize: 13)),
-          Text('Until ${s.untilDay}. Key ${s.shortKey}',
-              style: const TextStyle(fontSize: 13)),
-          Row(children: [
-            TextButton(
-                onPressed: () => _run('access-renew=${s.key}'),
-                child: Text('Renew for ${_now?.days ?? 30} days')),
-            TextButton(
-                style:
-                    TextButton.styleFrom(foregroundColor: Colors.redAccent),
-                onPressed: () => _run('access-remove=${s.key}'),
-                child: const Text('Remove access')),
+  Widget _card(ApnaColors c, SavedTechnician s) {
+    final days = _now?.days ?? 30;
+    final left = DateTime.fromMillisecondsSinceEpoch(s.until * 1000)
+        .difference(DateTime.now())
+        .inDays;
+    final part = days <= 0 ? 0.0 : (left / days).clamp(0.0, 1.0).toDouble();
+    final quiet = TextStyle(fontSize: 14, height: 1.4, color: c.quiet);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
+      decoration: apnaPanel(c),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(s.name,
+                      style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          color: c.ink)),
+                  Text('ID ${s.id}', style: quiet),
+                  if (s.connected)
+                    Text('Connected now',
+                        style: quiet.copyWith(
+                            color: c.ok, fontWeight: FontWeight.w600)),
+                ]),
+          ),
+          const SizedBox(width: 16),
+          Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            Text(
+                left < 1
+                    ? 'Ends today'
+                    : '$left ${left == 1 ? 'day' : 'days'} left',
+                style: TextStyle(
+                    fontSize: 14, fontWeight: FontWeight.w600, color: c.ink)),
+            Text('Until ${s.untilDay}', style: quiet),
           ]),
         ]),
-      );
+        const SizedBox(height: 14),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: LinearProgressIndicator(
+              value: part,
+              minHeight: 8,
+              backgroundColor: c.tint,
+              valueColor: const AlwaysStoppedAnimation<Color>(MyTheme.accent)),
+        ),
+        const SizedBox(height: 14),
+        Text('May ${s.may}.',
+            style: TextStyle(fontSize: 14, height: 1.4, color: c.ink)),
+        Text('Key ${s.shortKey}', style: quiet),
+        const SizedBox(height: 14),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          SizedBox(
+            height: 42,
+            child: ElevatedButton(
+                onPressed: () => _run('access-renew=${s.key}'),
+                child: Text('Renew for $days days')),
+          ),
+          SizedBox(
+            height: 42,
+            child: OutlinedButton(
+                style: apnaPlainButton(c),
+                onPressed: () => _run('access-remove=${s.key}'),
+                child: const Text('Remove access')),
+          ),
+        ]),
+      ]),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final c = ApnaColors.of(context);
     final now = _now;
     final log = _log;
-    return AlertDialog(
-      title: const Text('Saved access'),
-      content: SizedBox(
-        width: 460,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (now == null)
-                const Text('...')
-              else if (now.why.isNotEmpty)
-                Text(now.why)
-              else if (now.saved.isEmpty)
-                const Text('Nobody is saved. Each session needs your Accept.\n\n'
-                    'To save a technician you know and trust, tick "Always '
-                    'allow this technician" in the session window while they '
-                    'are connected.')
-              else
-                ...now.saved.map(_card),
-              if (_problem.isNotEmpty)
-                Text(_problem, style: const TextStyle(color: Colors.redAccent)),
-              if (now != null && now.why.isEmpty && log == null)
-                TextButton(
+    final text = TextStyle(fontSize: 14, height: 1.4, color: c.ink);
+    Widget box(Widget child) => Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 14),
+        padding: const EdgeInsets.all(24),
+        decoration: apnaPanel(c),
+        child: child);
+    return LayoutBuilder(
+      builder: (context, size) => SingleChildScrollView(
+        padding: size.maxWidth >= 700
+            ? const EdgeInsets.fromLTRB(28, 24, 28, 24)
+            : const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ApnaPageTitle(
+                'Saved access',
+                'These people can connect to this PC without asking.'
+                    '${(now?.max ?? 0) > 0 ? ' You can save up to ${now!.max}.' : ''}'),
+            const SizedBox(height: 20),
+            if (now == null)
+              Text('...', style: text)
+            else if (now.why.isNotEmpty)
+              box(Text(now.why, style: text))
+            else if (now.saved.isEmpty)
+              box(Text('Nobody is saved. Each session needs your Accept.',
+                  style: text))
+            else
+              ...now.saved.map((s) => _card(c, s)),
+            if (_problem.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 14),
+                child: Text(_problem,
+                    style: text.copyWith(color: Colors.redAccent)),
+              ),
+            Text(
+                'To save someone you know and trust, tick "Always allow this '
+                'technician" in the session window while they are connected. '
+                'Never save a person who phoned or messaged you first.',
+                style: text.copyWith(color: c.quiet)),
+            const SizedBox(height: 14),
+            if (now != null && now.why.isEmpty && log == null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton(
+                    style: apnaPlainButton(c),
                     onPressed: () {
                       _log = '';
                       _look();
                     },
                     child: const Text('Show log')),
-              if (log != null)
-                SelectableText(
-                    log.isEmpty
-                        ? 'The log is empty.'
-                        : log.split('\n').reversed.join('\n'),
-                    style: const TextStyle(fontSize: 12, height: 1.4)),
-            ],
-          ),
+              ),
+            if (log != null)
+              box(SelectableText(
+                  log.isEmpty
+                      ? 'The log is empty.'
+                      : log.split('\n').reversed.join('\n'),
+                  style: TextStyle(fontSize: 12, height: 1.5, color: c.ink))),
+          ],
         ),
       ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Close')),
-      ],
     );
   }
 }
