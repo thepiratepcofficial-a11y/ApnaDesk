@@ -342,6 +342,7 @@ async function finish(text) {
   clearInterval(timer); timer = 0;
   await stopRecording();
   await stopShare().catch(() => {});
+  shareNote = ''; repairs = 0; Object.assign(look, { share: 'off', sees: '', frames: -1, tries: 0, next: 0 });
   if (NEW_APP) windows('show');
   lastChat = 0; hands.clear(); photos.clear(); $('messages').replaceChildren(); $('chat-text').value = '';
   mine = { camera: true, ask: null, wanted: false, stopped: false, hand: false };
@@ -422,7 +423,7 @@ function poll() {
     busy = true;
     const at = changes;
     try {
-      const s = await call('state', { chat: lastChat }); if (misses) { misses = 0; step('server', 'ok'); }
+      const s = await call('state', { chat: lastChat, ...(isHost ? { share: shareState() } : { sees: look.sees }) }); if (misses) { misses = 0; step('server', 'ok'); }
       if (!timer || at !== changes) return; // answer from before the last Allow or Reject
       if (s.status === 'hosting') renderHost(s);
       else if (s.status === 'allowed') { drawChat(s); await obey(s); if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); rejoining = false; } }
@@ -459,16 +460,17 @@ async function enter({ token, media }) {
   });
   r.on(RoomEvent.TrackPublished, (pub, p) => wantTrack(pub, p))
     .on(RoomEvent.TrackSubscribed, attach)
+    .on(RoomEvent.TrackUnpublished, () => setTimeout(render))
     .on(RoomEvent.TrackUnsubscribed, (t) => { t.detach().forEach((n) => n.id !== 'screen' && n.remove()); render(); })
     .on(RoomEvent.ParticipantConnected, () => { limitMyCamera(); render(); })
     .on(RoomEvent.ParticipantDisconnected, () => { limitMyCamera(); render(); })
     .on(RoomEvent.TrackMuted, (pub, p) => { if (p === r.localParticipant && pub.source === Track.Source.Microphone) controls(); render(); })
     .on(RoomEvent.TrackUnmuted, render)
     .on(RoomEvent.LocalTrackPublished, (pub) => { if (pub.source === Track.Source.ScreenShare) clearDesktop(true); limitMyCamera(); controls(); render(); })
-    .on(RoomEvent.LocalTrackUnpublished, (pub) => { if (pub.source === Track.Source.ScreenShare) clearDesktop(false); controls(); render(); })
+    .on(RoomEvent.LocalTrackUnpublished, (pub) => { if (pub.source === Track.Source.ScreenShare && !original) clearDesktop(false); controls(); render(); })
     .on(RoomEvent.ActiveSpeakersChanged, render)
     .on(RoomEvent.Reconnecting, () => toast('The sound and screen stopped for a moment. Reconnecting…', 15000))
-    .on(RoomEvent.Reconnected, () => toast('Connected again'))
+    .on(RoomEvent.Reconnected, () => { calm(); toast('Connected again'); })
     .on(RoomEvent.AudioPlaybackStatusChanged, () => { if (!r.canPlaybackAudio) toast('Click anywhere to turn on the sound.'); })
     .on(RoomEvent.Disconnected, () => { if (room === r && !closing) rejoin(); });
   const slow = setTimeout(() => step('media', 'doing', 'This is taking longer than usual…'), 6000);
@@ -485,7 +487,7 @@ async function enter({ token, media }) {
     throw Object.assign(new Error('The class was found, but sound and screen are not connected yet.'), { media: true });
   } finally { clearTimeout(slow); }
   step('media', 'ok');
-  room = r;
+  room = r; calm();
   for (const p of r.remoteParticipants.values()) for (const pub of p.trackPublications.values()) wantTrack(pub, p);
   show('lobby', false); show('room', true); show('share', isHost); show('mute-all', isHost); show('requests', false);
   show('cam', !isHost); show('dev-cam', !isHost); show('hand', !isHost); show('record', isHost);
@@ -495,11 +497,11 @@ async function enter({ token, media }) {
   await r.startAudio().catch(() => {});
   await turnOn('Microphone', true);
   // After a lost connection the host does not have to share again.
-  if (isHost && original?.getVideoTracks()[0]?.readyState === 'live') await publishScreen().catch((e) => { failed('share', e); return stopShare(); });
+  if (isHost && original) await publishScreen().catch((e) => failed('share', e)); // guardShare() tries again
   if (!isHost && $('use-cam').checked && mine.camera) { mine.wanted = true; await turnOn('Camera', true); }
 }
 async function rejoin() {
-  clearDesktop(false); // the screen is not shared any more
+  if (!original) clearDesktop(false);
   toast('Connection lost. Trying again…', 15000);
   const lost = room;
   for (let i = 0; i < 20 && room === lost && timer; i++) {
@@ -544,7 +546,7 @@ function controls() {
   $('cam').disabled = !mine.camera;
   set('hand', mine.hand, 'Lower hand', 'Raise hand');
   set('record', !!recorder, 'Stop recording', 'Record');
-  set('share', lp.isScreenShareEnabled, 'Stop sharing', 'Share screen');
+  set('share', !!original, 'Stop sharing', 'Share screen');
 }
 $('mic').addEventListener('click', act(() => turnOn('Microphone', !room.localParticipant.isMicrophoneEnabled)));
 $('cam').addEventListener('click', async () => { mine.wanted = !room.localParticipant.isCameraEnabled; await turnOn('Camera', mine.wanted); });
@@ -565,6 +567,7 @@ $('chat-form').addEventListener('submit', act(async () => {
 // The host decides about cameras; the server enforces it. A camera that the student
 // never turned on starts only after the student says yes.
 async function obey(s) {
+  look.share = s.share; look.others = s.others;
   show('rec-note', s.recording);
   mine.hand = s.hand;
   if (mine.camera && !s.camera) {
@@ -681,7 +684,7 @@ async function stopRecording() {
   recorder = null; controls();
   call('host/recording', { on: false }).catch(() => {});
   toast('Saving the recording…', 120000);
-  try { const name = await r.stop(); if (name) toast(`Recording saved in Videos\\ApnaDesk: ${name}`, 15000); }
+  try { const name = await r.stop(); if (name) toast(/[\\/]/.test(name) ? `Windows refused the Videos folder. Recording saved here: ${name}` : `Recording saved in Videos\\ApnaDesk: ${name}`, 20000); }
   catch (e) { failed('recording', e); toast(`The recording could not be finished: ${e.message}`, 15000); }
 }
 // The screen is captured once in full quality. Students get a small copy, which saves data
@@ -691,29 +694,142 @@ async function shareScreen() {
   original = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 } }, audio: true, selfBrowserSurface: 'exclude' });
   const picture = original.getVideoTracks()[0];
   picture.contentHint = 'detail';
-  picture.addEventListener('ended', () => stopShare().catch((e) => failed('share', e))); // the browser's own "Stop sharing"
+  // The browser's own "Stop sharing", a closed window, or a screen that was unplugged.
+  // Only a click can start a new share, so the host must know at once.
+  picture.addEventListener('ended', () => {
+    shareNote = 'Screen sharing has stopped. Students do not see your screen now. Press "Share screen" to share again.';
+    report('share', 'the browser ended the screen capture');
+    windows('flash');
+    stopShare().catch((e) => failed('share', e));
+  });
   await publishScreen();
+  pollNow(); // students hear about it at once
 }
+// When the capture is silent for 5 seconds (a minimised window, a locked screen, a Windows
+// question), LiveKit would tell everybody that the screen is muted, while this PC still says
+// "sharing". When the small copy ends, LiveKit would take the screen out of the class. We keep
+// both to ourselves: students keep the last picture, and guardShare() repairs the rest.
+function ownCopy(track) {
+  const copy = track.clone();
+  for (const name of ['mute', 'unmute', 'ended']) copy.addEventListener(name, (e) => e.stopImmediatePropagation());
+  return copy;
+}
+let publishing = false;
 async function publishScreen() {
-  const [picture] = original.getVideoTracks(), [sound] = original.getAudioTracks(), lp = room.localParticipant;
-  const copy = picture.clone();
-  await copy.applyConstraints({ width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 15 } });
-  copy.contentHint = 'detail';
-  await lp.publishTrack(copy, { source: Track.Source.ScreenShare, simulcast: false, screenShareEncoding: { maxBitrate: 1200000, maxFramerate: 15 }, videoEncoding: { maxBitrate: 1200000, maxFramerate: 15 } });
-  if (sound?.readyState === 'live') await lp.publishTrack(sound.clone(), { source: Track.Source.ScreenShareAudio });
+  if (publishing || !original || !room) return;
+  publishing = true;
+  const from = original, lp = room.localParticipant;
+  try {
+    await takeDown(lp);
+    const [picture] = from.getVideoTracks(), [sound] = from.getAudioTracks();
+    const copy = ownCopy(picture);
+    await copy.applyConstraints({ width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 15 } });
+    copy.contentHint = 'detail';
+    await lp.publishTrack(copy, { source: Track.Source.ScreenShare, simulcast: false, screenShareEncoding: { maxBitrate: 1200000, maxFramerate: 15 }, videoEncoding: { maxBitrate: 1200000, maxFramerate: 15 } });
+    if (sound?.readyState === 'live') await lp.publishTrack(ownCopy(sound), { source: Track.Source.ScreenShareAudio });
+  } finally {
+    publishing = false; calm();
+    if (original !== from) await takeDown(lp).catch(() => {}); // the host stopped meanwhile
+  }
 }
-async function stopShare() {
-  const s = original; original = null;
-  stopStream(s);
-  const lp = room?.localParticipant;
+async function takeDown(lp) {
   for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
     const t = lp?.getTrackPublication(source)?.track;
     if (t) await lp.unpublishTrack(t, true);
   }
+}
+async function stopShare() {
+  const s = original; original = null;
+  stopStream(s);
+  await takeDown(room?.localParticipant);
   clearDesktop(false); controls(); render();
 }
+
+// ---- keeps the shared screen alive ------------------------------------------------
+// A still screen sends one picture a second, so ten silent seconds mean a fault.
+let quietUntil = 0; // after a connect or a new share, give it time before judging
+function calm(ms = 8000) { quietUntil = performance.now() + ms; }
+
+// Host: every student's window tells whether the picture arrives. If the share fell out of
+// the class, or nobody gets a picture, it is sent again without the host doing anything.
+let shareNote = '', repairs = 0, nextRepair = 0, silentSince = 0, blindSince = 0;
+function shareState() {
+  if (!original) return 'off';
+  return silentSince && performance.now() - silentSince > 4000 ? 'still' : 'on';
+}
+async function guardShare() {
+  const picture = original?.getVideoTracks()[0], t = performance.now();
+  silentSince = picture?.muted ? silentSince || t : 0;
+  const all = [...people.values()], no = all.filter((m) => m.sees === 'no'), yes = all.filter((m) => m.sees === 'yes');
+  blindSince = original && no.length && !yes.length ? blindSince || t : 0;
+  if (yes.length) repairs = 0;
+  if (!original || publishing || room.state !== 'connected' || t < quietUntil || t < nextRepair) return;
+  const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare), sent = pub?.track;
+  const why = !sent ? 'it had fallen out of the class' : sent.mediaStreamTrack.readyState !== 'live' ? 'its copy had ended'
+    : sent.isUpstreamPaused || pub.isMuted ? 'it was paused'
+    : blindSince && t - blindSince > 6000 && shareState() === 'on' ? `no picture at ${no.length} of ${all.length} students` : '';
+  if (!why) return;
+  repairs++;
+  nextRepair = t + Math.min(15000 * repairs, 60000);
+  report('share', `sent again (${repairs}): ${why}`);
+  // Two new shares did not help: the connection itself is bad. Disconnected starts rejoin().
+  if (sent && repairs % 3 === 0) return room.disconnect();
+  await publishScreen();
+}
+function drawShareNote() {
+  const all = [...people.values()], no = all.filter((m) => ['no', 'wait'].includes(m.sees)), away = all.filter((m) => m.sees === 'away').length;
+  const text = !original ? shareNote
+    : shareState() === 'still' ? 'Windows gives no new picture of what you share. Is the shared window minimised, or the screen locked? Students see the last picture. It goes on by itself.'
+    : !all.length ? '' : !no.some((m) => m.sees === 'no') && no.length ? `Your screen is connecting for: ${no.map((m) => m.name).join(', ')}.` : no.length ? `${all.length - no.length - away} of ${all.length} students see your screen. Connecting it again for: ${no.map((m) => m.name).join(', ')}.`
+    : `Your screen arrives at ${all.length - away === 1 ? '1 student' : `${all.length - away} students`}.${away ? ` ${away === 1 ? '1 has' : `${away} have`} the class window hidden or minimised.` : ''} To stop, press "Stop sharing" here.`;
+  if ($('share-note').textContent !== text) $('share-note').textContent = text;
+  $('share-note').classList.toggle('alert', !!text && !original);
+  show('share-note', !!text);
+}
+
+// Student: knows from the server that the host shares, so a missing picture is a fault here
+// or on the way. First ask for the picture again, then connect again.
+const look = { share: 'off', others: false, sees: '', frames: -1, at: 0, tries: 0, next: 0 };
+const screenOf = (p) => p?.getTrackPublication(Track.Source.ScreenShare);
+async function guardPicture() {
+  const t = performance.now(), pub = screenOf(room.remoteParticipants.get(hostPid)), track = pub?.track;
+  const fresh = () => { look.at = t; look.tries = 0; look.next = 0; };
+  if (look.share === 'off') { look.sees = ''; look.frames = -1; fresh(); return; }
+  // A minimised or covered window gets no picture on purpose. That saves data.
+  if (document.hidden) { look.sees = 'away'; look.frames = -1; fresh(); return; }
+  if (room.state !== 'connected' || t < quietUntil) { if (look.sees !== 'yes') look.sees = 'wait'; look.at = t; return; }
+  const n = track && !pub.isMuted ? (await track.getReceiverStats().catch(() => null))?.framesDecoded ?? -1 : -1;
+  if (n >= 0 && n !== look.frames) { if (look.frames >= 0 || n > 0) { if (look.sees === 'no') report('picture', `back after ${look.tries} tries`); look.sees = 'yes'; } look.frames = n; fresh(); return; }
+  const gone = t - look.at, limit = look.share === 'still' && look.frames > 0 ? Infinity : track ? 10000 : 5000;
+  if (gone < limit) { if (look.sees !== 'yes') look.sees = 'wait'; return; }
+  // Nothing to fetch until Windows gives the host a picture again.
+  if (look.share === 'still') { look.sees = 'wait'; look.at = t - limit; return; }
+  if (look.sees !== 'no') report('picture', `missing: ${!pub ? 'no screen in the class' : !track ? 'not received' : pub.isMuted ? 'muted' : track.streamState === 'paused' ? 'connection too slow' : 'no new pictures'}; others ${look.others ? 'see it' : 'do not'}`);
+  look.sees = 'no';
+  if (t < look.next || track?.streamState === 'paused') return; // too slow: the server sends it again as soon as it fits
+  look.tries++; look.next = t + Math.min(8000 * look.tries, 60000);
+  if (look.tries >= 3 && (look.others || look.tries >= 5)) { mediaFails = 1 - (mediaFails % 2); await room.disconnect(); return; } // the other way, see enter()
+  if (pub) { pub.setSubscribed(false); await new Promise((f) => setTimeout(f, 400)); pub.setSubscribed(true); }
+}
+function drawLook() {
+  const live = !$('screen').hidden;
+  const text = look.share === 'still' ? 'The host\'s picture is standing still: their shared window is minimised or their screen is locked.'
+    : look.share === 'on' && look.sees === 'no' && live ? (screenOf(room.remoteParticipants.get(hostPid))?.track?.streamState === 'paused' ? 'Your internet is too slow for the screen right now. It comes back by itself.' : 'The host\'s screen stopped arriving. Connecting it again…') : '';
+  if ($('stage-note').textContent !== text) $('stage-note').textContent = text;
+  show('stage-note', !!text && live);
+}
+let guarding = false;
+async function guard() {
+  if (!room || guarding || closing) return;
+  guarding = true;
+  try { await (isHost ? guardShare() : guardPicture()); if (room) { render(); if (isHost) controls(); } }
+  catch (e) { failed(isHost ? 'share' : 'picture', e); } finally { guarding = false; }
+}
+setInterval(guard, 2000);
+$('screen').addEventListener('playing', () => { if (!isHost) guard().then(() => pollNow()); });
 $('share').addEventListener('click', act(async () => {
-  try { await (room.localParticipant.isScreenShareEnabled ? stopShare() : shareScreen()); }
+  shareNote = '';
+  try { await (original ? stopShare() : shareScreen()); }
   catch (e) {
     await stopShare().catch(() => {});
     if (e.name !== 'NotAllowedError') { failed('share', e); toast('The screen could not be shared. Try again.'); }
@@ -768,12 +884,14 @@ function render() {
   const remote = [...room.remoteParticipants.values()];
   const host = isHost ? room.localParticipant : room.remoteParticipants.get(hostPid);
   const screen = host?.getTrackPublication(Track.Source.ScreenShare);
-  const live = !!screen?.track && !screen.isMuted;
-  if (isHost && live && $('screen').srcObject?.getVideoTracks()[0] !== screen.track.mediaStreamTrack) screen.track.attach($('screen'));
+  const live = isHost ? !!original : !!screen?.track && (!screen.isMuted || look.share !== 'off');
+  if (isHost && live && screen?.track && $('screen').srcObject?.getVideoTracks()[0] !== screen.track.mediaStreamTrack) screen.track.attach($('screen'));
   show('screen', live); show('stage-text', !live);
   $('stage-text').textContent = isHost
     ? `Your class is open. Tell students to enter your ID ${me} in ApnaDesk > Live Class > Join a class. Press "Share screen" when you are ready.`
-    : host ? 'The host is not sharing a screen right now.' : 'Waiting for the host to connect.';
+    : !host ? 'Waiting for the host to connect.'
+    : look.share === 'off' ? 'The host is not sharing a screen right now.' : look.share === 'still' ? 'The host is sharing the screen, but their PC gives no picture right now. It comes by itself.' : 'The host is sharing the screen. Connecting the picture…';
+  if (isHost) drawShareNote(); else drawLook();
   const students = remote.filter((p) => p.identity !== hostPid);
   $('people-h').textContent = isHost ? `Students (${students.length})` : `In class (${remote.length + 1})`;
   $('room-info').textContent = isHost ? `Your ID ${me}` : host ? `Host: ${host.name}` : '';
@@ -814,7 +932,8 @@ function render() {
     }
     const role = local ? ' (you)' : pid === hostPid ? ' (host)' : '';
     const text = `${p.name}${role}`;
-    const note = [m && `ID ${m.id}`, m?.hand && 'hand raised', p.isMicrophoneEnabled ? 'mic on' : 'muted', m?.camera === false ? 'camera off by you' : m?.declined && 'said no to camera'].filter(Boolean).join(' · ');
+    const note = [m && `ID ${m.id}`, m?.hand && 'hand raised', p.isMicrophoneEnabled ? 'mic on' : 'muted', m?.camera === false ? 'camera off by you' : m?.declined && 'said no to camera',
+      original && { yes: 'sees your screen', wait: 'screen is connecting', no: 'screen is connecting again', away: 'class window hidden' }[m?.sees]].filter(Boolean).join(' · ');
     const who = li.querySelector('.who');
     if (who.textContent !== text + note) who.replaceChildren(text, el('small', { textContent: note }));
   });
