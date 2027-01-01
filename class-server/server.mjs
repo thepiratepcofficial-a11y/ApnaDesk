@@ -17,7 +17,7 @@ import { createRelay, parsePorts, splitter } from './relay.mjs';
 
 const env = process.env;
 const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
-const VERSION = '0.1.8';
+const VERSION = '0.1.9';
 const LK_KEY = need('LIVEKIT_API_KEY');
 const LK_SECRET = need('LIVEKIT_API_SECRET');
 const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
@@ -28,7 +28,8 @@ const MAX_CLASSES = Number(env.MAX_CLASSES || 3);
 const MAX_WAITING = 40;
 const MAX_CLASS_MS = Number(env.MAX_CLASS_HOURS || 3) * 3600e3;
 const HOST_GONE_MS = Number(env.HOST_GONE_MS || 180e3);
-const STUDENT_GONE_MS = Number(env.STUDENT_GONE_MS || 45e3);
+const STUDENT_GONE_MS = Number(env.STUDENT_GONE_MS || 90e3);
+const SESSION_MS = Number(env.SESSION_MS || 3600e3); // a laptop may sleep during a break
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 
 const nonces = new Map();   // nonce -> expiry
@@ -38,7 +39,9 @@ const now = () => Date.now();
 const rnd = (n = 24) => randomBytes(n).toString('base64url');
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
-class Fail extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+class Fail extends Error { constructor(code, msg, reason) { super(msg); this.code = code; this.reason = reason; } }
+// The window signs in again by itself when it sees this reason.
+const expired = () => new Fail(401, 'This window has expired. Open Live Class again from ApnaDesk.', 'session');
 const cleanId = (v) => String(v || '').replace(/[\s-]/g, '');
 const cleanName = (v) => String(v || '').replace(/[\p{C}<>]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
 
@@ -58,7 +61,7 @@ function registeredKey(id) {
 function login({ id, pk, sig, nonce }) {
   const exp = nonces.get(nonce);
   nonces.delete(nonce); // one use only, whatever happens next
-  if (!exp || exp < now()) throw new Fail(401, 'This window has expired. Open Live Class again from ApnaDesk.');
+  if (!exp || exp < now()) throw expired();
   id = cleanId(id);
   const key = Buffer.from(String(pk || ''), 'base64');
   const signature = Buffer.from(String(sig || ''), 'base64');
@@ -66,7 +69,7 @@ function login({ id, pk, sig, nonce }) {
   let known;
   try { known = registeredKey(id); } catch (e) { log('hbbs database error:', e.message); throw new Fail(503, 'The class server cannot check IDs right now.'); }
   if (!known || known.length !== 32 || !timingSafeEqual(known, key)) {
-    throw new Fail(401, 'This ApnaDesk ID is not registered yet. Check that ApnaDesk shows "Ready", then try again.');
+    throw new Fail(401, 'This ApnaDesk ID is not registered yet. Check that ApnaDesk shows "Ready", then try again.', 'unregistered');
   }
   const pub = createPublicKey({ key: Buffer.concat([SPKI, key]), format: 'der', type: 'spki' });
   if (!verify(null, Buffer.concat([PREFIX, Buffer.from(nonce)]), pub, signature)) throw new Fail(401, 'Could not verify this PC.');
@@ -182,6 +185,15 @@ function allowedStudent(s) {
   return m;
 }
 
+// Nothing was heard from this student for a while. Their window joins again by itself.
+async function lostStudent(s) {
+  const { cls: c, me: m } = s;
+  s.me = undefined;
+  c.waiting.delete(m.pid);
+  if (c.members.has(m.pid)) await removeMember(c, m, 'lost');
+  m.status = 'lost';
+}
+
 const checked = { at: 0, result: null };
 const api = {
   async 'host/start'(s, b) {
@@ -193,6 +205,7 @@ const api = {
       hostName: cleanName(b.name) || 'Host', title: cleanName(b.title) || 'Live class',
       started: now(), waiting: new Map(), members: new Map(), banned: new Set(), sockets: new Map(), ended: '',
       chat: [], chatNumber: 0, recording: false,
+      approved: new Map(), // student ID -> who the host let in; for a way back after a lost connection
     };
     await livekit('CreateRoom', { name: c.room, empty_timeout: 300, max_participants: MAX_STUDENTS + 1 }, { roomCreate: true });
     classes.set(s.id, c);
@@ -209,6 +222,7 @@ const api = {
     m.status = 'allowed';
     m.chatFrom = c.chatNumber; // sees what is written from now on
     c.members.set(m.pid, m);
+    c.approved.set(m.id, m);
     return {};
   },
   async 'host/reject'(s, b) {
@@ -249,7 +263,7 @@ const api = {
   async 'host/remove'(s, b) {
     const c = hostClass(s);
     const m = memberOf(c, b.pid);
-    c.banned.add(m.id);
+    c.banned.add(m.id); c.approved.delete(m.id);
     await removeMember(c, m, 'removed');
     return {};
   },
@@ -266,13 +280,19 @@ const api = {
     for (const m of [...c.waiting.values()]) if (m.id === s.id) c.waiting.delete(m.pid);
     for (const m of [...c.members.values()]) if (m.id === s.id) await removeMember(c, m, 'replaced');
     const m = { pid: `s-${rnd(6)}`, id: s.id, name, status: 'waiting', since: now(), photo: cleanPhoto(b.photo), camera: true, ask: 0, declined: false, hand: 0, chatFrom: 0 };
-    c.waiting.set(m.pid, m);
+    // The host already let this ID in, and the ID is proven at the login. So a student
+    // who lost the connection comes back without a second question to the host.
+    const before = c.approved.get(s.id);
+    if (before && c.members.size < MAX_STUDENTS) {
+      m.status = 'allowed'; m.camera = before.camera; m.chatFrom = before.chatFrom; m.hand = before.hand;
+      c.members.set(m.pid, m); c.approved.set(s.id, m);
+    } else c.waiting.set(m.pid, m);
     s.cls = c; s.me = m;
     return { title: c.title, hostName: c.hostName };
   },
   async 'student/leave'(s) {
     const { cls: c, me: m } = s;
-    if (c && m) { c.waiting.delete(m.pid); if (c.members.has(m.pid)) await removeMember(c, m, 'left'); }
+    if (c && m) { c.waiting.delete(m.pid); if (c.approved.get(m.id) === m) c.approved.delete(m.id); if (c.members.has(m.pid)) await removeMember(c, m, 'left'); }
     s.cls = s.me = undefined;
     return {};
   },
@@ -316,6 +336,7 @@ const api = {
       return { status: 'hosting', chat: messagesAfter(c, b.chat), me: c.hostPid, waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
     }
     const m = s.me;
+    if (!m) return { status: 'lost' };
     const inside = m.status === 'allowed' && { chat: messagesAfter(c, b.chat, m.chatFrom), me: m.pid, camera: m.camera, ask: m.ask, hand: m.hand > 0, recording: c.recording };
     return { status: m.status, hostPid: c.hostPid, hostName: c.hostName, title: c.title, ...inside };
   },
@@ -336,9 +357,9 @@ setInterval(() => {
     const c = s.cls;
     if (c && !c.ended) {
       if (c.hostSession === s) { if (idle > HOST_GONE_MS) endClass(c, 'The host left the class.'); }
-      else if (idle > STUDENT_GONE_MS) api['student/leave'](s).catch(() => {});
+      else if (s.me && idle > STUDENT_GONE_MS) lostStudent(s).catch((e) => log(e.message));
     }
-    if (idle > 600e3) sessions.delete(k);
+    if (idle > SESSION_MS) sessions.delete(k);
   }
   for (const c of classes.values()) if (t - c.started > MAX_CLASS_MS) endClass(c, 'The class reached its time limit.');
 }, 5000).unref();
@@ -396,14 +417,14 @@ async function handle(req, res) {
     const data = await body(req, name === 'student/join' ? 40000 : 8192); // a join may bring a photo
     if (name === 'login') return send(200, login(data));
     const s = sessions.get(req.headers['x-class-session']);
-    if (!s) throw new Fail(401, 'This window has expired. Open Live Class again from ApnaDesk.');
+    if (!s) throw expired();
     if (!Object.hasOwn(api, name)) throw new Fail(404, 'Not found');
     s.seen = now();
     return send(200, await api[name](s, data));
   } catch (e) {
     if (!(e instanceof Fail)) log('error', e);
     else if (e.code !== 404 || req.method === 'POST') log(`refused ${req.url.split('?')[0]}: ${e.code} ${e.message}`);
-    if (!res.headersSent) send(e.code >= 400 ? e.code : 500, { error: e instanceof Fail ? e.message : 'The class server had an error. Try again.' });
+    if (!res.headersSent) send(e.code >= 400 ? e.code : 500, { reason: e.reason, error: e instanceof Fail ? e.message : 'The class server had an error. Try again.' });
   }
 }
 
@@ -451,7 +472,9 @@ const onRequest = (req, res) => (req.method === 'GET' && /^\/rtc\/.*validate/.te
 const web = http.createServer(onRequest).on('upgrade', upgrade);
 web.keepAliveTimeout = 65e3;
 if (!env.TLS_CERT && env.ALLOW_PLAIN !== '1') { console.error('Set TLS_CERT and TLS_KEY'); process.exit(1); }
-const incoming = splitter(web, relay);
+const pass = splitter(web, relay);
+// Notices within minutes when a laptop left the Wi-Fi without saying goodbye.
+const incoming = (sock) => { sock.setKeepAlive?.(true, 30e3); pass(sock); };
 const server = env.TLS_CERT
   ? tls.createServer({ cert: readFileSync(env.TLS_CERT), key: readFileSync(need('TLS_KEY')), minVersion: 'TLSv1.2', ALPNProtocols: ['http/1.1'] }, incoming)
   : net.createServer(incoming);
