@@ -1747,6 +1747,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       }
       return EXIT_FAILURE;""",
      1, "Windows: the ApnaDesk icon brings minimised sessions back"),
+    # ---- upgrades ------------------------------------------------------------------
+    ("src/core_main.rs",
+     """    if get_modified_time(&path) > get_modified_time(&Config::file())
+        && get_modified_time(&path) < get_exe_time()
+    {""",
+     """    // ApnaDesk: this runs at every upgrade. The user's copy can hold another device
+    // key than the service. Taking it over would make this PC a stranger to every
+    // PC that saved it, so it is only used when the service has no identity yet.
+    let own: Config = load_path(Config::file());
+    if !own.is_empty() {
+        log::info!("The service keeps its own ID and device key");
+    } else if get_modified_time(&path) > get_modified_time(&Config::file())
+        && get_modified_time(&path) < get_exe_time()
+    {""",
+     1, "Upgrade: keep the device key"),
 ]
 
 # (file, first line, first line AFTER the part, new text, label)

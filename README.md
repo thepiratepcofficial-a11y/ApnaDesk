@@ -7,7 +7,7 @@ Free, open-source remote support and live classes for Windows 10 and 11 (64-bit)
 - **Out of your way.** During a session the ApnaDesk windows are minimised. The ApnaDesk icon at the clock blinks for as long as someone is connected; click it to chat, record or disconnect.
 - **Voice call and chat** during a session. A call rings until you answer or decline, with echo cancellation for people without a headset.
 - **Recording.** Both people can record the session with both voices. Files go to `Videos\ApnaDesk` (.webm or .mkv). The person being helped sees when the other side records.
-- **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute, remove, or stop the camera of anyone. There is a class chat and a raise-hand button. Only the host sees student cameras and photos. The host can record the shared screen with their own voice; students are not in it. A class never gives control of a PC.
+- **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute, remove, or stop the camera of anyone. There is a class chat and a raise-hand button. Only the host sees student cameras and photos. If the network drops, a student the host already allowed comes back alone. The host can record the shared screen in its full size with their own voice; students are not in it. A class never gives control of a PC.
 - No accounts, no usage limits, no router settings.
 
 ## Download
@@ -49,7 +49,7 @@ See [PRIVACY.md](PRIVACY.md).
 
 ## Uninstall
 
-Windows Settings > Apps > Installed apps > ApnaDesk > Uninstall. This also removes the ApnaDesk service, its start with Windows and its firewall rule.
+Windows Settings > Apps > Installed apps > ApnaDesk > Uninstall. This also removes the ApnaDesk service, its start with Windows and its firewall rule. If this PC has saved technicians, you are asked whether to keep them. To update ApnaDesk, do not uninstall it: run the new installer over the old version.
 
 ## Code signing policy
 
