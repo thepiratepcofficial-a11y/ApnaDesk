@@ -17,7 +17,7 @@ import { createRelay, parsePorts, splitter } from './relay.mjs';
 
 const env = process.env;
 const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
-const VERSION = '0.1.7';
+const VERSION = '0.1.8';
 const LK_KEY = need('LIVEKIT_API_KEY');
 const LK_SECRET = need('LIVEKIT_API_SECRET');
 const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
@@ -107,13 +107,14 @@ async function livekit(method, data, grant) {
   return r.json();
 }
 const admin = (c) => ({ roomAdmin: true, room: c.room });
-const joinToken = (c, pid, name, isHost) => jwt({
+// The host has no camera in the class. A student's camera goes only to the host, and
+// not at all while the host has it turned off (m.camera === false).
+const joinToken = (c, pid, name, m) => jwt({
   sub: pid, name,
-  video: isHost
-    ? { roomJoin: true, room: c.room, canPublish: true, canSubscribe: true, canPublishData: false }
-    : { roomJoin: true, room: c.room, canPublish: true, canSubscribe: true, canPublishData: false,
-        canPublishSources: ['microphone', 'camera'] },
+  video: { roomJoin: true, room: c.room, canPublish: true, canSubscribe: true, canPublishData: false,
+    canPublishSources: m ? ['microphone', ...(m.camera ? ['camera'] : [])] : ['microphone', 'screen_share', 'screen_share_audio'] },
 }, 120);
+const hostToken = (c) => joinToken(c, c.hostPid, c.hostName);
 
 // ---- media through our own port ---------------------------------------------
 // LiveKit's UDP ports on this server. Add yours here if livekit.yaml uses others.
@@ -154,14 +155,31 @@ async function removeMember(c, m, status) {
   c.members.delete(m.pid);
   await livekit('RemoveParticipant', { room: c.room, identity: m.pid }, admin(c)).catch(() => {});
 }
-async function muteTracks(c, pid, kind) {
+async function muteMic(c, pid) {
   const p = await livekit('GetParticipant', { room: c.room, identity: pid }, admin(c));
-  const src = kind === 'camera' ? ['CAMERA', 1] : ['MICROPHONE', 2];
   for (const t of p.tracks || []) {
-    if (src.includes(t.source) && !t.muted) {
+    if (['MICROPHONE', 2].includes(t.source) && !t.muted) {
       await livekit('MutePublishedTrack', { room: c.room, identity: pid, track_sid: t.sid, muted: true }, admin(c));
     }
   }
+}
+
+// ---- chat and photos ------------------------------------------------------------
+// Only in the memory of this server, and gone when the class ends.
+const MAX_MESSAGES = 200;
+// Keeps the joiners that Urdu and emoji need; removes control and reordering marks.
+const cleanText = (v) => String(v || '').replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 500);
+const messagesAfter = (c, n, from = 0) => c.chat.filter((m) => m.n > Math.max(Number(n) || 0, from));
+// A small JPEG that the class page made. Nothing else is passed on to the host.
+function cleanPhoto(v) {
+  if (typeof v !== 'string' || v.length > 30000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(v)) return '';
+  return Buffer.from(v.slice(23, 31), 'base64').subarray(0, 3).toString('hex') === 'ffd8ff' ? v : '';
+}
+
+function allowedStudent(s) {
+  const { cls: c, me: m } = s;
+  if (!c || c.ended || !m || m.status !== 'allowed') throw new Fail(403, 'You are not in a class.');
+  return m;
 }
 
 const checked = { at: 0, result: null };
@@ -174,12 +192,13 @@ const api = {
       room: `class-${rnd(9)}`, host: s.id, hostSession: s, hostPid: `h-${rnd(6)}`,
       hostName: cleanName(b.name) || 'Host', title: cleanName(b.title) || 'Live class',
       started: now(), waiting: new Map(), members: new Map(), banned: new Set(), sockets: new Map(), ended: '',
+      chat: [], chatNumber: 0, recording: false,
     };
     await livekit('CreateRoom', { name: c.room, empty_timeout: 300, max_participants: MAX_STUDENTS + 1 }, { roomCreate: true });
     classes.set(s.id, c);
     s.cls = c;
     log(`class ${c.room} started`);
-    return { token: joinToken(c, c.hostPid, c.hostName, true), title: c.title, max: MAX_STUDENTS, media: mediaLogin(c, c.hostPid) };
+    return { token: hostToken(c), title: c.title, max: MAX_STUDENTS, media: mediaLogin(c, c.hostPid) };
   },
   async 'host/allow'(s, b) {
     const c = hostClass(s);
@@ -188,6 +207,7 @@ const api = {
     if (c.members.size >= MAX_STUDENTS) throw new Fail(409, `The class is full (${MAX_STUDENTS} students).`);
     c.waiting.delete(m.pid);
     m.status = 'allowed';
+    m.chatFrom = c.chatNumber; // sees what is written from now on
     c.members.set(m.pid, m);
     return {};
   },
@@ -199,12 +219,31 @@ const api = {
   },
   async 'host/mute'(s, b) {
     const c = hostClass(s);
-    await muteTracks(c, memberOf(c, b.pid).pid, b.kind);
+    await muteMic(c, memberOf(c, b.pid).pid);
     return {};
   },
+  // Off: the camera stops and the student cannot start it. On: the student may use
+  // it again, and their window asks them, unless it was on when the host stopped it.
+  async 'host/camera'(s, b) {
+    const c = hostClass(s);
+    const m = memberOf(c, b.pid);
+    m.camera = !!b.on;
+    m.declined = false;
+    if (m.camera) m.ask++;
+    await livekit('UpdateParticipant', { room: c.room, identity: m.pid, permission: {
+      can_subscribe: true, can_publish: true, can_publish_data: false,
+      can_publish_sources: ['MICROPHONE', ...(m.camera ? ['CAMERA'] : [])] } }, admin(c));
+    return {};
+  },
+  async 'host/hand'(s, b) { const c = hostClass(s); memberOf(c, b.pid).hand = 0; return {}; },
+  async 'host/photo'(s, b) {
+    const c = hostClass(s);
+    return { photo: (c.members.get(b.pid) || c.waiting.get(b.pid))?.photo || '' };
+  },
+  async 'host/recording'(s, b) { hostClass(s).recording = !!b.on; return {}; },
   async 'host/mute-all'(s) {
     const c = hostClass(s);
-    await Promise.allSettled([...c.members.keys()].map((pid) => muteTracks(c, pid, 'microphone')));
+    await Promise.allSettled([...c.members.keys()].map((pid) => muteMic(c, pid)));
     return {};
   },
   async 'host/remove'(s, b) {
@@ -226,7 +265,7 @@ const api = {
     if (c.waiting.size >= MAX_WAITING) throw new Fail(503, 'Too many people are waiting. Try again soon.');
     for (const m of [...c.waiting.values()]) if (m.id === s.id) c.waiting.delete(m.pid);
     for (const m of [...c.members.values()]) if (m.id === s.id) await removeMember(c, m, 'replaced');
-    const m = { pid: `s-${rnd(6)}`, id: s.id, name, status: 'waiting', since: now() };
+    const m = { pid: `s-${rnd(6)}`, id: s.id, name, status: 'waiting', since: now(), photo: cleanPhoto(b.photo), camera: true, ask: 0, declined: false, hand: 0, chatFrom: 0 };
     c.waiting.set(m.pid, m);
     s.cls = c; s.me = m;
     return { title: c.title, hostName: c.hostName };
@@ -235,6 +274,20 @@ const api = {
     const { cls: c, me: m } = s;
     if (c && m) { c.waiting.delete(m.pid); if (c.members.has(m.pid)) await removeMember(c, m, 'left'); }
     s.cls = s.me = undefined;
+    return {};
+  },
+  async 'student/hand'(s, b) { const m = allowedStudent(s); m.hand = b.up ? m.hand || now() : 0; return {}; },
+  async 'student/no-camera'(s) { allowedStudent(s).declined = true; return {}; },
+  async chat(s, b) {
+    const c = s.cls;
+    const host = c && !c.ended && c.hostSession === s;
+    const m = host ? null : allowedStudent(s);
+    const text = cleanText(b.text);
+    if (!text) throw new Fail(400, 'Write a message first.');
+    if (now() - (s.wrote || 0) < 700) throw new Fail(429, 'Please wait a moment before the next message.');
+    s.wrote = now();
+    c.chat.push({ n: ++c.chatNumber, from: host ? c.hostPid : m.pid, name: host ? c.hostName : m.name, host, text });
+    if (c.chat.length > MAX_MESSAGES) c.chat.shift();
     return {};
   },
   // The window asks this before "Start class", so a server fault is seen early.
@@ -254,23 +307,24 @@ const api = {
     return {};
   },
   // Polled every 2 seconds by both sides.
-  async state(s) {
+  async state(s, b) {
     const c = s.cls;
     if (!c) return { status: 'none' };
     if (c.ended) return { status: 'ended', reason: c.ended };
     if (c.hostSession === s) {
-      const show = (m) => ({ pid: m.pid, id: m.id, name: m.name, since: m.since });
-      return { status: 'hosting', waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
+      const show = (m) => ({ pid: m.pid, id: m.id, name: m.name, since: m.since, photo: !!m.photo, camera: m.camera, declined: m.declined, hand: m.hand });
+      return { status: 'hosting', chat: messagesAfter(c, b.chat), me: c.hostPid, waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
     }
     const m = s.me;
-    return { status: m.status, hostPid: c.hostPid, hostName: c.hostName, title: c.title };
+    const inside = m.status === 'allowed' && { chat: messagesAfter(c, b.chat, m.chatFrom), me: m.pid, camera: m.camera, ask: m.ask, hand: m.hand > 0, recording: c.recording };
+    return { status: m.status, hostPid: c.hostPid, hostName: c.hostName, title: c.title, ...inside };
   },
   async token(s) {
     const { cls: c, me: m } = s;
     if (!c || c.ended) throw new Fail(410, 'The class has ended.');
-    if (c.hostSession === s) return { token: joinToken(c, c.hostPid, c.hostName, true), title: c.title, media: mediaLogin(c, c.hostPid) };
+    if (c.hostSession === s) return { token: hostToken(c), title: c.title, media: mediaLogin(c, c.hostPid) };
     if (m?.status !== 'allowed') throw new Fail(403, 'The host has not allowed you yet.');
-    return { token: joinToken(c, m.pid, m.name, false), title: c.title, hostPid: c.hostPid, media: mediaLogin(c, m.pid) };
+    return { token: joinToken(c, m.pid, m.name, m), title: c.title, hostPid: c.hostPid, media: mediaLogin(c, m.pid) };
   },
 };
 
@@ -314,9 +368,9 @@ function limited(ip) {
   // A whole school can share one address, so this only stops floods.
   return ++h[0] > 3000;
 }
-async function body(req) {
+async function body(req, max) {
   let n = 0; const parts = [];
-  for await (const p of req) { n += p.length; if (n > 8192) throw new Fail(413, 'Too large'); parts.push(p); }
+  for await (const p of req) { n += p.length; if (n > max) throw new Fail(413, 'Too large'); parts.push(p); }
   try { const o = JSON.parse(Buffer.concat(parts).toString() || '{}'); return o && typeof o === 'object' ? o : {}; }
   catch { throw new Fail(400, 'Bad request'); }
 }
@@ -339,7 +393,7 @@ async function handle(req, res) {
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) throw new Fail(404, 'Not found');
     const name = url.pathname.slice(5);
-    const data = await body(req);
+    const data = await body(req, name === 'student/join' ? 40000 : 8192); // a join may bring a photo
     if (name === 'login') return send(200, login(data));
     const s = sessions.get(req.headers['x-class-session']);
     if (!s) throw new Fail(401, 'This window has expired. Open Live Class again from ApnaDesk.');
