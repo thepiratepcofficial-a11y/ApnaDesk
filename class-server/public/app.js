@@ -19,8 +19,17 @@ const isHost = (params.get('role') || saved.role) === 'host';
 const APP_VERSION = params.get('app') || saved.app || '';
 // Small service of the ApnaDesk app on this PC, for the windows on the desktop.
 const CTL = Number(params.get('ctl') || saved.ctl || 0), CTL_KEY = params.get('ck') || saved.ck || '';
-function windows(action) { // hide | show | flash
+const NEW_APP = (([a, b, c]) => a > 0 || b > 1 || (b === 1 && c >= 8))(APP_VERSION.split('.').map(Number));
+// Asks the app to do something on this PC. Returns its answer as text.
+async function app(action, body) {
+  const r = await fetch(`http://127.0.0.1:${CTL}/${action}/${CTL_KEY}`, { method: 'POST', body });
+  if (!r.ok) throw new Error((await r.text().catch(() => '')) || `status ${r.status}`);
+  return r.text();
+}
+function windows(action) { // hide | show | flash, from app 0.1.8 also hide-app | show-class
   if (!CTL || !CTL_KEY) return;
+  if (!NEW_APP && action === 'hide-app') return;
+  if (!NEW_APP && action === 'show-class') action = 'show';
   fetch(`http://127.0.0.1:${CTL}/${action}/${CTL_KEY}`, { method: 'POST' })
     .then((r) => { if (!r.ok) throw new Error(`status ${r.status}`); })
     .catch((e) => {
@@ -32,11 +41,15 @@ let desktopCleared = false;
 function clearDesktop(on) {
   if (!isHost || on === desktopCleared) return;
   desktopCleared = on;
-  windows(on ? 'hide' : 'show');
+  windows(on ? 'hide' : 'show-class');
 }
+const knock = () => { if (desktopCleared || document.hidden) windows('flash'); };
 
 let session = '', me = '', room = null, hostPid = '', timer = 0, known = new Set(), busy = false, closing = false, changes = 0;
-let people = new Map(); // host only: pid -> { name, id }
+let people = new Map(); // host only: pid -> what the server knows about a student
+let pollNow = () => {}, lastChat = 0, hands = new Set();
+let mine = { camera: true, ask: null, wanted: false, stopped: false, hand: false }; // student only
+const photos = new Map(); // host only: pid -> picture
 
 // ---- small helpers --------------------------------------------------------
 const store = {
@@ -99,6 +112,25 @@ function chime(sink) {
 }
 
 // ---- devices --------------------------------------------------------------
+// ---- profile photo (students) ------------------------------------------------
+const photo = () => store.get('photo');
+function drawPhoto() {
+  $('photo').src = photo() || 'data:,'; show('photo', !!photo()); show('photo-remove', !!photo());
+}
+$('photo-file').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+  try {
+    const img = await createImageBitmap(file), side = Math.min(img.width, img.height), c = document.createElement('canvas');
+    c.width = c.height = 160;
+    c.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 160, 160);
+    store.set('photo', c.toDataURL('image/jpeg', 0.8));
+    drawPhoto();
+  } catch { toast('This picture cannot be used. Choose a JPG or PNG file.'); }
+});
+$('photo-remove').addEventListener('click', () => { store.set('photo', ''); drawPhoto(); });
+
 const KINDS = { audioinput: 'microphone', audiooutput: 'speaker', videoinput: 'camera' };
 const chosen = { audioinput: store.get('audioinput'), audiooutput: store.get('audiooutput'), videoinput: store.get('videoinput') };
 let list = [], micStream = null, camStream = null, meterStop = null;
@@ -144,6 +176,7 @@ async function askAgain(what) {
     const p = new URLSearchParams({ hop: HOP + 1, role: isHost ? 'host' : 'student', session, me, app: APP_VERSION, ctl: CTL, ck: CTL_KEY, want: what,
       name: formOf().name.value, host: $('join-form').host.value, title: $('host-form').elements.title.value });
     moving = closing = true;
+    await stopRecording();
     await room?.disconnect().catch(() => {});
     if (HOP) location.replace(`http://127.0.0.1:${location.port}/#${p}`); // it remembers the new name
     else { store.set('hop', 1); p.delete('hop'); location.replace(hopUrl(1, p)); }
@@ -238,11 +271,15 @@ const formOf = () => $(isHost ? 'host-form' : 'join-form').elements;
 const homeForm = () => (isHost ? 'host-form' : 'join-form');
 async function finish(text) {
   clearInterval(timer); timer = 0;
+  await stopRecording();
   clearDesktop(false);
+  if (NEW_APP) windows('show');
+  lastChat = 0; hands.clear(); photos.clear(); $('messages').replaceChildren(); $('chat-text').value = '';
+  mine = { camera: true, ask: null, wanted: false, stopped: false, hand: false };
   const r = room; room = null; people.clear(); known.clear();
   await r?.disconnect();
   if (document.fullscreenElement) document.exitFullscreen();
-  $('dev-dialog').close(); $('audio').replaceChildren(); $('people').replaceChildren(); $('req-list').replaceChildren();
+  $('dev-dialog').close(); $('cam-dialog').close(); $('audio').replaceChildren(); $('people').replaceChildren(); $('req-list').replaceChildren();
   $('screen').srcObject = null; document.title = 'ApnaDesk Live Class';
   $('over-text').textContent = text; lobby('over');
 }
@@ -280,7 +317,7 @@ submit('host-form', 'Starting…', async (f) => {
 submit('join-form', 'Asking…', async (f) => {
   if (!f.host.value.trim()) throw new Error("Enter the host's ApnaDesk ID.");
   store.set('name', f.name.value); store.set('host', f.host.value);
-  const r = await call('student/join', { host: f.host.value, name: f.name.value });
+  const r = await call('student/join', { host: f.host.value, name: f.name.value, photo: photo() });
   $('title').textContent = r.title;
   $('wait-text').textContent = `${r.hostName} has been asked to let you in. Keep this window open.`;
   lobby('waiting'); poll();
@@ -295,10 +332,10 @@ function poll() {
     busy = true;
     const at = changes;
     try {
-      const s = await call('state'); misses = 0;
+      const s = await call('state', { chat: lastChat }); misses = 0;
       if (!timer || at !== changes) return; // answer from before the last Allow or Reject
       if (s.status === 'hosting') renderHost(s);
-      else if (s.status === 'allowed') { if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); } }
+      else if (s.status === 'allowed') { drawChat(s); await obey(s); if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); } }
       else if (s.status === 'ended') await finish(s.reason);
       else if (s.status === 'rejected') await finish('The host did not let you in.');
       else if (s.status === 'removed') await finish('The host removed you from the class.');
@@ -310,7 +347,7 @@ function poll() {
       else if (++misses % 5 === 0) toast(e.message);
     } finally { busy = false; }
   };
-  timer = setInterval(tick, 2000); tick();
+  timer = setInterval(tick, 2000); pollNow = tick; tick();
 }
 
 // ---- room -----------------------------------------------------------------
@@ -354,11 +391,13 @@ async function enter({ token, media }) {
   room = r;
   for (const p of r.remoteParticipants.values()) for (const pub of p.trackPublications.values()) wantTrack(pub, p);
   show('lobby', false); show('room', true); show('share', isHost); show('mute-all', isHost); show('requests', false);
+  show('cam', !isHost); show('dev-cam', !isHost); show('hand', !isHost); show('record', isHost);
+  windows('hide-app'); // the other ApnaDesk windows
   $('leave').textContent = isHost ? 'End class' : 'Leave';
   render(); controls();
   await r.startAudio().catch(() => {});
   await turnOn('Microphone', true);
-  if ($('use-cam').checked) await turnOn('Camera', true);
+  if (!isHost && $('use-cam').checked && mine.camera) { mine.wanted = true; await turnOn('Camera', true); }
 }
 async function rejoin() {
   clearDesktop(false); // the screen is not shared any more
@@ -372,10 +411,10 @@ async function rejoin() {
   }
   if (room === lost) finish('The connection was lost.');
 }
-// Data saving: every student gets the host and all voices. Student cameras go to the host only.
-function wantTrack(pub, p) {
-  const camera = pub.source === Track.Source.Camera;
-  pub.setSubscribed(!camera || isHost || p.identity === hostPid);
+// Data saving: every student gets the host's screen and all voices. Student cameras go to
+// the host only, and the host sends no camera at all.
+function wantTrack(pub) {
+  pub.setSubscribed(pub.source !== Track.Source.Camera || isHost);
 }
 function limitMyCamera() {
   if (!room || isHost) return;
@@ -402,11 +441,138 @@ function controls() {
   const lp = room.localParticipant;
   const set = (id, on, a, b) => { $(id).textContent = on ? a : b; $(id).setAttribute('aria-pressed', on); };
   set('mic', lp.isMicrophoneEnabled, 'Mute mic', 'Unmute mic');
-  set('cam', lp.isCameraEnabled, 'Camera off', 'Camera on');
+  set('cam', lp.isCameraEnabled, 'Camera off', mine.camera ? 'Camera on' : 'Camera stopped by host');
+  $('cam').disabled = !mine.camera;
+  set('hand', mine.hand, 'Lower hand', 'Raise hand');
+  set('record', !!recorder, 'Stop recording', 'Record');
   set('share', lp.isScreenShareEnabled, 'Stop sharing', 'Share screen');
 }
 $('mic').addEventListener('click', act(() => turnOn('Microphone', !room.localParticipant.isMicrophoneEnabled)));
-$('cam').addEventListener('click', act(() => turnOn('Camera', !room.localParticipant.isCameraEnabled)));
+$('cam').addEventListener('click', async () => { mine.wanted = !room.localParticipant.isCameraEnabled; await turnOn('Camera', mine.wanted); });
+$('cam-yes').addEventListener('click', async () => { $('cam-dialog').close(); mine.wanted = true; await turnOn('Camera', true); });
+$('cam-dialog').addEventListener('cancel', () => call('student/no-camera').catch(() => {}));
+$('cam-no').addEventListener('click', act(async () => { $('cam-dialog').close(); await call('student/no-camera'); }));
+$('hand').addEventListener('click', act(async () => { await call('student/hand', { up: !mine.hand }); mine.hand = !mine.hand; controls(); }));
+$('record').addEventListener('click', act(() => (recorder ? stopRecording() : startRecording())));
+$('chat-form').addEventListener('submit', act(async () => {
+  const text = $('chat-text').value.trim();
+  if (!text) return;
+  await call('chat', { text });
+  $('chat-text').value = '';
+  await pollNow();
+  $('chat-text').focus();
+}));
+
+// The host decides about cameras; the server enforces it. A camera that the student
+// never turned on starts only after the student says yes.
+async function obey(s) {
+  show('rec-note', s.recording);
+  mine.hand = s.hand;
+  if (mine.camera && !s.camera) {
+    mine.camera = false; mine.stopped = mine.wanted; mine.wanted = false;
+    $('cam-dialog').close();
+    if (room) await turnOn('Camera', false);
+    toast('The host turned off your camera.');
+  } else if (s.camera) mine.camera = true;
+  const asked = mine.ask !== null && s.ask > mine.ask;
+  mine.ask = s.ask;
+  if (asked && s.camera && room && !room.localParticipant.isCameraEnabled) {
+    if (mine.stopped) { mine.stopped = false; mine.wanted = true; await turnOn('Camera', true); toast('The host turned your camera on again.'); }
+    else if (!$('cam-dialog').open) { $('cam-dialog').showModal(); knock(); }
+  }
+  controls();
+}
+
+// ---- chat -------------------------------------------------------------------
+function drawChat(s) {
+  const box = $('messages'), fresh = (s.chat || []).filter((m) => m.n > lastChat);
+  if (!fresh.length) return;
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  for (const m of fresh) {
+    const own = m.from === s.me;
+    box.append(el('li', { className: own ? 'mine' : m.host ? 'host' : '' }, el('b', { textContent: own ? 'You' : m.host ? `${m.name} (host)` : m.name }), m.text));
+  }
+  while (box.children.length > 300) box.firstChild.remove();
+  lastChat = fresh.at(-1).n;
+  if (atEnd || fresh.some((m) => m.from === s.me)) box.scrollTop = box.scrollHeight;
+  if (fresh.some((m) => m.from !== s.me)) knock();
+}
+
+// ---- class recording (host) ---------------------------------------------------
+// Picture: the shared screen. Sound: only the host's microphone. Students are never
+// in it. The app on this PC writes the file while the class runs.
+let recorder = null;
+async function startRecording() {
+  if (!CTL || !NEW_APP) throw new Error('Recording needs ApnaDesk 0.1.8 or newer on this PC.');
+  if (!window.MediaStreamTrackGenerator || !window.MediaStreamTrackProcessor) throw new Error('This browser cannot record the class. Update Microsoft Edge.');
+  const W = 1280, H = 720, canvas = new OffscreenCanvas(W, H), g = canvas.getContext('2d', { alpha: false });
+  const picture = new MediaStreamTrackGenerator({ kind: 'video' }), out = picture.writable.getWriter();
+  const sound = new AudioContext(), mix = sound.createMediaStreamDestination();
+  const begin = performance.now();
+  let last = 0, source = null, reader = null, mic = null, micNode = null, queue = Promise.resolve(), ended = false;
+  const put = () => { last = performance.now(); const f = new VideoFrame(canvas, { timestamp: Math.round((last - begin) * 1000) }); out.write(f).catch(() => f.close()); };
+  const card = () => {
+    g.fillStyle = '#0d151c'; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#dbe4ea'; g.textAlign = 'center'; g.font = '600 40px "Segoe UI",sans-serif'; g.fillText($('title').textContent, W / 2, H / 2 - 10, W - 120);
+    g.font = '24px "Segoe UI",sans-serif'; g.fillText('The screen is not shared right now', W / 2, H / 2 + 36);
+    put();
+  };
+  async function follow(track) { // frames arrive here also while the window is minimised
+    const copy = track.clone(), from = new MediaStreamTrackProcessor({ track: copy, maxBufferSize: 2 }).readable.getReader();
+    reader = from;
+    try {
+      for (;;) {
+        const { done, value: f } = await from.read();
+        if (done) break;
+        if (reader === from && performance.now() - last >= 60) {
+          const k = Math.min(W / f.displayWidth, H / f.displayHeight), w = f.displayWidth * k, h = f.displayHeight * k;
+          g.fillStyle = '#000'; g.fillRect(0, 0, W, H); g.drawImage(f, (W - w) / 2, (H - h) / 2, w, h);
+          put();
+        }
+        f.close();
+      }
+    } catch (e) { console.warn(e); } finally { copy.stop(); }
+  }
+  const check = () => {
+    const lp = room?.localParticipant;
+    const s = lp?.getTrackPublication(Track.Source.ScreenShare)?.track?.mediaStreamTrack;
+    const screen = s?.readyState === 'live' ? s : null;
+    if (screen !== source) { source = screen; reader?.cancel().catch(() => {}); reader = null; if (screen) follow(screen); else card(); }
+    const m = lp?.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack || null; // another one after a device change
+    if (m !== mic) { micNode?.disconnect(); mic = m; micNode = m && sound.createMediaStreamSource(new MediaStream([m])); micNode?.connect(mix); }
+    if (performance.now() - last > 900) put(); // a still screen sends no frames
+  };
+  await app('rec-start');
+  const rec = new MediaRecorder(new MediaStream([picture, mix.stream.getAudioTracks()[0]]),
+    { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 1500000, audioBitsPerSecond: 64000, videoKeyFrameIntervalDuration: 5000 });
+  const clean = () => { ended = true; clearInterval(beat); reader?.cancel().catch(() => {}); reader = null; out.close().catch(() => {}); picture.stop(); sound.close(); };
+  rec.ondataavailable = ({ data }) => {
+    if (data.size) queue = queue.then(() => app('rec-data', data.slice())).catch((e) => { // a Blob without a type needs no extra question from the browser
+      if (ended) return;
+      failed('recording', e); toast(`The recording stopped: ${e.message}`, 15000); stopRecording();
+    });
+  };
+  rec.onerror = (e) => { failed('recording', e.error || e); stopRecording(); };
+  card(); check();
+  const beat = setInterval(check, 300);
+  recorder = { async stop() {
+    if (rec.state !== 'inactive') { const over = new Promise((f) => { rec.onstop = f; }); rec.stop(); await over; }
+    clean(); await queue;
+    return app('rec-stop');
+  } };
+  rec.start(2000);
+  controls();
+  call('host/recording', { on: true }).catch(() => {});
+  toast('Recording the shared screen and your voice. Students are not recorded.');
+}
+async function stopRecording() {
+  const r = recorder;
+  if (!r) return;
+  recorder = null; controls();
+  call('host/recording', { on: false }).catch(() => {});
+  try { const name = await r.stop(); if (name) toast(`Recording saved in Videos\\ApnaDesk: ${name}`, 15000); }
+  catch (e) { failed('recording', e); toast(`The recording could not be finished: ${e.message}`, 15000); }
+}
 $('share').addEventListener('click', act(async () => {
   const on = !room.localParticipant.isScreenShareEnabled;
   try {
@@ -430,13 +596,23 @@ function renderHost(s) {
   people = new Map(s.members.map((m) => [m.pid, m]));
   const fresh = s.waiting.filter((w) => !known.has(w.pid));
   known = new Set(s.waiting.map((w) => w.pid));
-  if (fresh.length) { chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput')); toast(`${fresh[0].name} wants to join`); if (desktopCleared) windows('flash'); }
-  document.title = s.waiting.length ? `(${s.waiting.length}) wants to join - Live Class` : 'ApnaDesk Live Class';
+  const ring = () => { chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput')); knock(); };
+  if (fresh.length) { ring(); toast(`${fresh[0].name} wants to join`); }
+  const raised = s.members.filter((m) => m.hand), up = raised.find((m) => !hands.has(m.pid));
+  hands = new Set(raised.map((m) => m.pid));
+  if (up) { ring(); toast(`${up.name} raised a hand`); }
+  drawChat(s);
+  for (const m of [...s.waiting, ...s.members]) {
+    if (!m.photo || photos.has(m.pid)) continue;
+    photos.set(m.pid, '');
+    call('host/photo', { pid: m.pid }).then((r) => { photos.set(m.pid, r.photo); render(); }, () => photos.delete(m.pid));
+  }
+  document.title = s.waiting.length ? `(${s.waiting.length}) wants to join - Live Class` : raised.length ? `(${raised.length}) hand raised - Live Class` : 'ApnaDesk Live Class';
   show('requests', s.waiting.length > 0); $('req-count').textContent = `(${s.waiting.length})`;
   if ([...$('req-list').children].map((n) => n.dataset.pid).join() !== s.waiting.map((w) => w.pid).join()) {
     $('req-list').replaceChildren(...s.waiting.map((w) => {
       const go = (name) => act(async () => { changes++; try { await call(name, { pid: w.pid }); } finally { changes++; li.remove(); } });
-      const li = el('li', {}, el('span', { className: 'who' }, w.name, el('small', { textContent: `ID ${w.id}` })),
+      const li = el('li', {}, el('div', { className: 'person' }, el('img', { className: 'face', alt: '', hidden: true }), el('span', { className: 'who' }, w.name, el('small', { textContent: `ID ${w.id}` }))),
         el('div', { className: 'row' }, el('button', { type: 'button', textContent: 'Allow', onclick: go('host/allow') }),
           el('button', { type: 'button', className: 'plain', textContent: 'Reject', onclick: go('host/reject') })));
       li.dataset.pid = w.pid;
@@ -447,6 +623,10 @@ function renderHost(s) {
 }
 function render() {
   if (!room) return;
+  for (const li of $('req-list').children) {
+    const pic = photos.get(li.dataset.pid), img = li.querySelector('img');
+    if (pic && img.hidden) { img.src = pic; img.hidden = false; }
+  }
   const remote = [...room.remoteParticipants.values()];
   const host = isHost ? room.localParticipant : room.remoteParticipants.get(hostPid);
   const screen = host?.getTrackPublication(Track.Source.ScreenShare);
@@ -460,37 +640,55 @@ function render() {
   $('people-h').textContent = isHost ? `Students (${students.length})` : `In class (${remote.length + 1})`;
   $('room-info').textContent = isHost ? `Your ID ${me}` : host ? `Host: ${host.name}` : '';
 
-  const rows = isHost ? students : [...remote, room.localParticipant];
+  const hand = (p) => people.get(p.identity)?.hand || Infinity; // first raised, first in the list
+  const rows = isHost ? students.sort((a, b) => hand(a) - hand(b) || 0) : [...remote, room.localParticipant];
   const box = $('people');
   for (const li of [...box.children]) if (!rows.some((p) => p.identity === li.dataset.pid)) li.remove();
-  for (const p of rows) {
-    let li = [...box.children].find((n) => n.dataset.pid === p.identity);
+  rows.forEach((p, at) => {
+    const pid = p.identity, m = people.get(pid);
+    let li = [...box.children].find((n) => n.dataset.pid === pid);
     if (!li) {
-      li = el('li', {}, el('span', { className: 'who' }), el('div', { className: 'row' }));
-      li.dataset.pid = p.identity;
+      li = el('li', {}, el('div', { className: 'person' }, ...(isHost ? [el('span', { className: 'face' })] : []), el('span', { className: 'who' })));
+      li.dataset.pid = pid;
       if (isHost) {
-        const pid = p.identity;
-        li.lastChild.append(
-          el('button', { type: 'button', className: 'plain', textContent: 'Mute', onclick: act(() => call('host/mute', { pid, kind: 'microphone' })) }),
-          el('button', { type: 'button', className: 'plain', textContent: 'Camera off', onclick: act(() => call('host/mute', { pid, kind: 'camera' })) }),
-          el('button', { type: 'button', className: 'plain', textContent: 'Remove', onclick: act(async () => { if (confirm(`Remove ${p.name}? They cannot join this class again.`)) await call('host/remove', { pid }); }) }));
+        const button = (name, text, fn) => { const b = el('button', { type: 'button', className: 'plain', textContent: text, onclick: act(async () => { await fn(); await pollNow(); }) }); b.dataset.do = name; return b; };
+        li.append(el('div', { className: 'row' },
+          button('hand', 'Lower hand', () => call('host/hand', { pid })),
+          button('mute', 'Mute', () => call('host/mute', { pid })),
+          button('camera', '', () => call('host/camera', { pid, on: !room.remoteParticipants.get(pid)?.isCameraEnabled })),
+          button('remove', 'Remove', async () => { if (confirm(`Remove ${p.name}? They cannot join this class again.`)) await call('host/remove', { pid }); })));
       }
-      box.append(li);
     }
+    if (box.children[at] !== li) { box.insertBefore(li, box.children[at] || null); li.querySelector('video')?.play().catch(() => {}); }
     const local = p === room.localParticipant;
     const cam = p.getTrackPublication(Track.Source.Camera);
-    const v = li.querySelector('video');
-    if (cam?.track && !cam.isMuted && (isHost || p.identity === hostPid || local)) { if (!v) li.prepend(cam.track.attach()); } else v?.remove();
+    const v = li.querySelector('video'), live = !!cam?.track && !cam.isMuted && (isHost || local);
+    if (live) { if (!v) li.firstChild.prepend(cam.track.attach()); } else v?.remove();
+    li.classList.toggle('seen', live);
     li.classList.toggle('speaking', p.isSpeaking);
-    const role = local ? ' (you)' : p.identity === hostPid ? ' (host)' : '';
-    const text = `${p.name}${role}`, note = [people.get(p.identity) && `ID ${people.get(p.identity).id}`, p.isMicrophoneEnabled ? 'mic on' : 'muted'].filter(Boolean).join(' · ');
+    if (isHost) {
+      const face = li.querySelector('.face'), pic = photos.get(pid) || '';
+      if ((face.firstElementChild?.src || '') !== pic || !face.firstChild) face.replaceChildren(pic ? el('img', { className: 'face', src: pic, alt: '' }) : [...p.name][0] || '?');
+      const b = (name) => li.querySelector(`[data-do=${name}]`);
+      li.classList.toggle('hand', !!m?.hand);
+      b('hand').hidden = !m?.hand; b('mute').hidden = !p.isMicrophoneEnabled;
+      b('camera').textContent = p.isCameraEnabled ? 'Camera off' : m?.camera === false ? 'Camera on' : 'Ask for camera';
+    }
+    const role = local ? ' (you)' : pid === hostPid ? ' (host)' : '';
+    const text = `${p.name}${role}`;
+    const note = [m && `ID ${m.id}`, m?.hand && 'hand raised', p.isMicrophoneEnabled ? 'mic on' : 'muted', m?.camera === false ? 'camera off by you' : m?.declined && 'said no to camera'].filter(Boolean).join(' · ');
     const who = li.querySelector('.who');
     if (who.textContent !== text + note) who.replaceChildren(text, el('small', { textContent: note }));
-  }
+  });
 }
 
 window.addEventListener('beforeunload', (e) => { if (isHost && room && !moving) e.preventDefault(); });
-window.addEventListener('pagehide', () => { closing = true; room?.disconnect(); });
+window.addEventListener('pagehide', () => {
+  closing = true;
+  // The window was closed: finish the recording and bring the ApnaDesk windows back.
+  if (CTL && NEW_APP && room) for (const a of [...(recorder ? ['rec-stop'] : []), ...(moving ? [] : ['show'])]) fetch(`http://127.0.0.1:${CTL}/${a}/${CTL_KEY}`, { method: 'POST', keepalive: true }).catch(() => {});
+  room?.disconnect();
+});
 
 // ---- start ----------------------------------------------------------------
 async function checkService() {
@@ -501,7 +699,7 @@ async function start() {
   const app = $('versions').textContent;
   if (APP_VERSION) $('versions').textContent = `ApnaDesk v${APP_VERSION} · ${app}`;
   $('room-version').textContent = APP_VERSION ? `v${APP_VERSION}` : app;
-  show('host-form', isHost); show('join-form', !isHost);
+  show('host-form', isHost); show('join-form', !isHost); show('student-look', !isHost); drawPhoto();
   document.querySelectorAll('input[name=name]').forEach((i) => { i.value = params.get('name') || store.get('name'); });
   $('join-form').elements.host.value = params.get('host') || store.get('host');
   $('host-form').elements.title.value = params.get('title') || '';
@@ -528,11 +726,11 @@ async function start() {
   }
   checkService().catch(() => {}); // the reason is shown in the list
   if (now.status === 'hosting' || now.status === 'allowed') {
-    try { const t = await call('token'); hostPid = t.hostPid || ''; await beginClass(t); if (params.get('want') === 'camera') await turnOn('Camera', true); return; }
+    try { const t = await call('token'); hostPid = t.hostPid || ''; await beginClass(t); if (params.get('want') === 'camera' && !isHost) { mine.wanted = true; await turnOn('Camera', true); } return; }
     catch (e) { formProblem(e.message); }
   } else if (now.status === 'waiting') { $('wait-text').textContent = `${now.hostName} has been asked to let you in. Keep this window open.`; lobby('waiting'); poll(); }
   await startMicPreview();
-  if (params.get('want') === 'camera') { $('use-cam').checked = true; await startCamPreview(); }
+  if (params.get('want') === 'camera' && !isHost) { $('use-cam').checked = true; await startCamPreview(); }
   await refreshDevices();
 }
 if (!moving) start();

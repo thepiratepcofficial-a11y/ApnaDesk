@@ -15,8 +15,14 @@
   <div class="lobby-grid">
     <section class="devices" aria-labelledby="dev-h">
       <h2 id="dev-h">Your devices</h2>
-      <video id="preview" autoplay playsinline muted hidden></video>
-      <label class="check"><input type="checkbox" id="use-cam"> Use my camera</label>
+      <div id="student-look" hidden>
+        <div class="photo-row"><img id="photo" alt="" hidden><div>
+          <label>Profile photo <input type="file" id="photo-file" accept="image/*"></label>
+          <button type="button" id="photo-remove" class="plain" hidden>Remove photo</button></div></div>
+        <video id="preview" autoplay playsinline muted hidden></video>
+        <label class="check"><input type="checkbox" id="use-cam"> Use my camera</label>
+        <p class="hint">Only the host sees your photo and camera.</p>
+      </div>
       <label>Microphone <select data-kind="audioinput"></select></label>
       <div class="meter" aria-hidden="true"><i id="level"></i></div>
       <label>Speaker <select data-kind="audiooutput"></select></label>
@@ -58,7 +64,9 @@
     <video id="screen" autoplay playsinline hidden></video>
     <p id="stage-text"></p>
   </section>
-  <aside aria-label="People">
+  <aside aria-label="People and chat">
+   <div class="people">
+    <p id="rec-note" class="hint" hidden>The host is recording the shared screen and their own voice. You are not recorded.</p>
     <div class="trouble" role="alert" hidden></div>
     <section id="requests" hidden>
       <h2>Wants to join <span id="req-count"></span></h2>
@@ -66,13 +74,21 @@
     </section>
     <div class="side-head"><h2 id="people-h">Students</h2><button type="button" id="mute-all" class="plain" hidden>Mute all</button></div>
     <ul id="people"></ul>
+   </div>
+   <section class="chat" aria-labelledby="chat-h">
+    <h2 id="chat-h">Class chat</h2>
+    <ol id="messages" aria-live="polite"></ol>
+    <form id="chat-form"><input id="chat-text" maxlength="500" placeholder="Write to the class" aria-label="Message to the class" autocomplete="off"><button>Send</button></form>
+   </section>
   </aside>
   <footer>
     <div class="info"><strong id="title"></strong> <span id="room-info"></span> <span id="room-version"></span></div>
     <div class="controls">
       <button type="button" id="mic" aria-pressed="true">Mute mic</button>
       <button type="button" id="cam" aria-pressed="false">Camera on</button>
+      <button type="button" id="hand" aria-pressed="false" hidden>Raise hand</button>
       <button type="button" id="share" hidden>Share screen</button>
+      <button type="button" id="record" aria-pressed="false" hidden>Record</button>
       <button type="button" id="full">Full screen</button>
       <button type="button" id="dev" class="plain">Devices</button>
       <button type="button" id="leave" class="end">Leave</button>
@@ -81,8 +97,11 @@
   <dialog id="dev-dialog"><form method="dialog"><h2>Devices</h2>
     <label>Microphone <select data-kind="audioinput"></select></label>
     <label>Speaker <select data-kind="audiooutput"></select></label>
-    <label>Camera <select data-kind="videoinput"></select></label>
+    <label id="dev-cam">Camera <select data-kind="videoinput"></select></label>
     <button>Done</button></form></dialog>
+  <dialog id="cam-dialog"><h2>The host asks for your camera</h2>
+    <p>Only the host will see you. You can turn it off again at any time.</p>
+    <div class="row"><button type="button" id="cam-yes">Turn on camera</button><button type="button" id="cam-no" class="plain">Not now</button></div></dialog>
 </main>
 <div id="audio" hidden></div>
 <script src="/livekit-client.umd.js"></script>
