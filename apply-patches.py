@@ -133,6 +133,12 @@ PATCHES = [
      "#[cfg(windows)]\n"
      "mod apnadesk_trust;\n"
      "#[cfg(windows)]\n"
+     "mod apnadesk_ring;\n"
+     "#[cfg(windows)]\n"
+     "mod apnadesk_class_record;\n"
+     "#[cfg(windows)]\n"
+     "mod apnadesk_webm;\n"
+     "#[cfg(windows)]\n"
      "mod apnadesk_trust_store;\n"
      "#[cfg(windows)]\nmod live_class;\n"
      "mod kcp_stream;",
@@ -972,12 +978,22 @@ Uint8List _padCursor(Uint8List data, int size) {
      """            Future.delayed(Duration.zero, () {
               windowOnTop(null);
             });
-          }""",
+          }
+        }""",
      """            cmHiddenTimer?.cancel(); // or it would hide the call
             cmHiddenTimer = null;
-            Future.delayed(Duration.zero, showIncomingCall);
-          }""",
+            jumpTo(client.id);
+            Future.delayed(Duration.zero, askInSessionWindow);
+          }
+        } else if (wasRinging && isWindows) {
+          settleSessionWindow();
+        }""",
      1, "Client window: always show an incoming call"),
+    ("flutter/lib/models/server_model.dart",
+     "        _clients[index].inVoiceCall = client.inVoiceCall;\n",
+     "        final wasRinging = _clients[index].incomingVoiceCall;\n"
+     "        _clients[index].inVoiceCall = client.inVoiceCall;\n",
+     1, "Client window: notice the end of ringing"),
     ("flutter/lib/models/server_model.dart",
      "import 'package:flutter/material.dart';\n",
      "import 'package:flutter/material.dart';\nimport 'package:flutter_hbb/desktop/widgets/apnadesk_voice.dart';\n",
@@ -1273,7 +1289,9 @@ pub fn is_store_app() -> bool {
                         &self.hash.apnadesk_nonce,
                         self.stream.is_secured(),
                     );
-                    if crate::apnadesk_trust::allow(&self.apnadesk_key, &self.lr).is_some() {
+                    let saved = crate::apnadesk_trust::allow(&self.apnadesk_key, &self.lr).is_some();
+                    crate::apnadesk_trust::set_quiet(saved);
+                    if saved {
                         self.apnadesk_waits = true;
                         return self.apnadesk_saved_login().await;
                     }
@@ -1292,10 +1310,15 @@ pub fn is_store_app() -> bool {
      """    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {""",
      """    /// ApnaDesk: starts a session without Accept, but only once the session window
-    /// is running, so it is never hidden from the client. Returns like `on_message`.
+    /// is running, so the client can always see and end it. At the Windows sign-in
+    /// screen no window is possible; there it starts at the sign-in, and until then
+    /// Windows' own password or PIN protects the PC. Returns like `on_message`.
     #[cfg(windows)]
     async fn apnadesk_saved_login(&mut self) -> bool {
-        if self.authorized || !self.apnadesk_waits || !self.apnadesk_window {
+        if self.authorized || !self.apnadesk_waits {
+            return true;
+        }
+        if !self.apnadesk_window && !crate::platform::is_prelogin() {
             return true;
         }
         self.apnadesk_waits = false;
@@ -1413,18 +1436,317 @@ pub fn is_store_app() -> bool {
             .lock()""",
      1, "Saved access: session list and log"),
     ("flutter/lib/models/server_model.dart",
-     """        if (!hideCm) windowManager.minimize();
+     """    Future.delayed(Duration.zero, () async {
+      if (!hideCm) windowOnTop(null);
+    });
+    // Only do the hidden task when on Desktop.
+    if (client.authorized && isDesktop) {
+      cmHiddenTimer = Timer(const Duration(seconds: 3), () {
+        if (!hideCm) windowManager.minimize();
         cmHiddenTimer = null;
       });
     }
-    parent.target?.chatModel""",
-     """        // ApnaDesk: a session without Accept is never put out of sight.
-        if (!hideCm) settleSessionWindow();
+""",
+     """    Future.delayed(Duration.zero, () async {
+      if (isWindows) {
+        // ApnaDesk: saved access starts minimised, a question opens the window.
+        await (client.authorized ? settleSessionWindow() : askInSessionWindow());
+      } else if (!hideCm) {
+        windowOnTop(null);
+      }
+    });
+    // Only do the hidden task when on Desktop.
+    if (client.authorized && isDesktop && !isWindows) {
+      cmHiddenTimer = Timer(const Duration(seconds: 3), () {
+        if (!hideCm) windowManager.minimize();
         cmHiddenTimer = null;
       });
     }
-    parent.target?.chatModel""",
-     1, "Saved access: the session window stays visible"),
+""",
+     1, "Session window: saved access starts minimised"),
+    ("flutter/lib/models/server_model.dart",
+     "            if (!hideCm) showCmWindow();\n",
+     "            if (!hideCm && !settledSessions) showCmWindow();\n",
+     1, "Session window: do not open it again"),
+    ("flutter/lib/models/server_model.dart",
+     """      } else if (!hideCm) {
+        showCmWindow();
+      }
+    }
+    if (_clients.length != oldClientLenght) {""",
+     """      } else if (!hideCm && !settledSessions) {
+        showCmWindow();
+      }
+    }
+    if (_clients.length != oldClientLenght) {""",
+     1, "Session window: do not open it again (list)"),
+    ("flutter/lib/models/server_model.dart",
+     """      if (desktopType == DesktopType.cm && !hideCm) {
+        showCmWindow();
+      }
+      scrollToBottom();""",
+     """      if (desktopType == DesktopType.cm && !hideCm && !settledSessions) {
+        showCmWindow();
+      }
+      scrollToBottom();""",
+     1, "Session window: do not open it again (new session)"),
+    ("flutter/lib/models/server_model.dart",
+     "  void _addTab(Client client) {\n",
+     """  /// ApnaDesk: nobody waits for an answer, so the window stays out of the way.
+  bool get settledSessions =>
+      isWindows &&
+      _clients.isNotEmpty &&
+      _clients.every((c) => c.authorized || c.disconnected);
+
+  /// ApnaDesk: after the last session, close finished tabs that nobody looks at
+  /// and bring back the windows that were minimised at its start.
+  Future<void> _tidySessions() async {
+    if (!isWindows) return;
+    if (_clients.any((c) => !c.disconnected)) {
+      // Another session goes on, and no question is open any more.
+      if (await windowManager.isAlwaysOnTop()) await settleSessionWindow();
+      return;
+    }
+    await bind.mainGetCommon(key: 'apnadesk-windows:show');
+    if (_clients.isNotEmpty && await windowManager.isMinimized()) {
+      for (final c in _clients.toList()) {
+        await bind.cmRemoveDisconnectedConnection(connId: c.id);
+      }
+    }
+  }
+
+  void _addTab(Client client) {
+""",
+     1, "Session window: helpers"),
+    ("flutter/lib/models/server_model.dart",
+     """      if (desktopType == DesktopType.cm && _clients.isEmpty) {
+        hideCmWindow();
+      }
+      if (isAndroid) androidUpdatekeepScreenOn();
+      notifyListeners();
+    } catch (e) {
+      debugPrint("onClientRemove failed,error:$e");""",
+     """      if (desktopType == DesktopType.cm && _clients.isEmpty) {
+        hideCmWindow();
+      }
+      if (desktopType == DesktopType.cm) _tidySessions();
+      if (isAndroid) androidUpdatekeepScreenOn();
+      notifyListeners();
+    } catch (e) {
+      debugPrint("onClientRemove failed,error:$e");""",
+     1, "Session window: tidy up after the last session"),
+    ("flutter/lib/main.dart",
+     """  if (hide) {
+    await hideCmWindow(isStartup: true);
+  } else {
+    await showCmWindow(isStartup: true);
+  }
+  setResizable(false);""",
+     """  final quiet = isWindows &&
+      await bind.cmGetConfig(name: 'apnadesk-access-quiet') == 'Y';
+  if (hide || quiet) {
+    // Saved access: the window opens minimised once the session is known.
+    await hideCmWindow(isStartup: true);
+  } else {
+    await showCmWindow(isStartup: true);
+  }
+  setResizable(false);""",
+     1, "Session window: no flash on the screen with saved access"),
+    # ---- ringtone ---------------------------------------------------------------
+    ("src/ui_cm_interface.rs",
+     """        self.ui_handler.remove_connection(id, close);
+    }
+""",
+     """        self.ui_handler.remove_connection(id, close);
+        #[cfg(windows)]
+        apnadesk_ring();
+    }
+""",
+     1, "Ringtone: stop when the session ends"),
+    ("src/ui_cm_interface.rs",
+     """            client.incoming_voice_call = false;
+            client.in_voice_call = true;
+            self.ui_handler.update_voice_call_state(client);
+        }
+    }
+""",
+     """            client.incoming_voice_call = false;
+            client.in_voice_call = true;
+            self.ui_handler.update_voice_call_state(client);
+        }
+        #[cfg(windows)]
+        apnadesk_ring();
+    }
+""",
+     1, "Ringtone: stop when the call is answered"),
+    ("src/ui_cm_interface.rs",
+     """            client.incoming_voice_call = true;
+            client.in_voice_call = false;
+            self.ui_handler.update_voice_call_state(client);
+        }
+    }
+""",
+     """            client.incoming_voice_call = true;
+            client.in_voice_call = false;
+            self.ui_handler.update_voice_call_state(client);
+        }
+        #[cfg(windows)]
+        apnadesk_ring();
+    }
+""",
+     1, "Ringtone: start with the call"),
+    ("src/ui_cm_interface.rs",
+     """            client.incoming_voice_call = false;
+            client.in_voice_call = false;
+            self.ui_handler.update_voice_call_state(client);
+        }
+    }
+}
+""",
+     """            client.incoming_voice_call = false;
+            client.in_voice_call = false;
+            self.ui_handler.update_voice_call_state(client);
+        }
+        #[cfg(windows)]
+        apnadesk_ring();
+    }
+}
+
+/// ApnaDesk: rings while any connected person waits for an answer.
+#[cfg(windows)]
+fn apnadesk_ring() {
+    let waits = |c: &Client| c.incoming_voice_call && !c.disconnected;
+    let ringing = CLIENTS.read().unwrap().values().any(waits);
+    crate::apnadesk_ring::update(ringing);
+}
+""",
+     1, "Ringtone: stop when the call is declined or cancelled"),
+    ("Cargo.toml",
+     """    "shellapi",
+    "devguid",
+""",
+     """    "shellapi",
+    "playsoundapi",
+    "devguid",
+""",
+     1, "Ringtone: Windows sound function"),
+    # ---- icon at the clock --------------------------------------------------------
+    ("src/ipc.rs",
+     "                        crate::Connection::alive_conns().len()\n",
+     "                        // ApnaDesk: people who are in, not those who only ask.\n"
+     "                        crate::apnadesk_trust::people()\n",
+     1, "Tray: count real sessions"),
+    ("src/tray.rs",
+     """    let icon = tray_icon::Icon::from_rgba(icon_rgba, icon_width, icon_height)
+        .context("Failed to open icon")?;
+""",
+     """    // ApnaDesk: the icon blinks between these two while somebody is connected.
+    #[cfg(windows)]
+    let alert_icon = tray_icon::Icon::from_rgba(
+        apnadesk_alert(&icon_rgba, icon_width, icon_height),
+        icon_width,
+        icon_height,
+    )
+    .context("Failed to make the second icon")?;
+    let icon = tray_icon::Icon::from_rgba(icon_rgba, icon_width, icon_height)
+        .context("Failed to open icon")?;
+    #[cfg(windows)]
+    let (mut sessions, mut alert, mut last_blink) = (0usize, false, std::time::Instant::now());
+""",
+     1, "Tray: second icon for blinking"),
+    ("src/tray.rs",
+     """                            return;
+                        }
+                        open_func();
+                        last_click""",
+     """                            return;
+                        }
+                        // During a session this opens its window, with Disconnect.
+                        if sessions == 0 || !crate::apnadesk_windows::open_session_window() {
+                            open_func();
+                        }
+                        last_click""",
+     1, "Tray: a click opens the session window"),
+    ("src/tray.rs",
+     """                Data::ControlledSessionCount(count) => {
+                    _tray_icon""",
+     """                Data::ControlledSessionCount(count) => {
+                    sessions = count;
+                    _tray_icon""",
+     1, "Tray: remember the sessions"),
+    ("src/tray.rs",
+     """        #[cfg(windows)]
+        if let Ok(data) = ipc_receiver.try_recv() {""",
+     """        #[cfg(windows)]
+        if (sessions > 0 || alert) && last_blink.elapsed() >= Duration::from_millis(600) {
+            last_blink = std::time::Instant::now();
+            alert = sessions > 0 && !alert;
+            let next = if alert { &alert_icon } else { &icon };
+            if let Some(t) = _tray_icon.lock().unwrap().as_mut() {
+                t.set_icon(Some(next.clone())).ok();
+            }
+        }
+
+        #[cfg(windows)]
+        if let Ok(data) = ipc_receiver.try_recv() {""",
+     1, "Tray: blink while somebody is connected"),
+    ("src/tray.rs",
+     "fn load_icon_from_asset() -> Option<image::DynamicImage> {\n",
+     """/// The icon with a large red dot that is still clear at 16 pixels.
+#[cfg(windows)]
+fn apnadesk_alert(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    let size = width.min(height) as f32;
+    let (r, cx, cy) = (size * 0.34, width as f32 - size * 0.36, height as f32 - size * 0.36);
+    for y in 0..height {
+        for x in 0..width {
+            let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+            let i = ((y * width + x) * 4) as usize;
+            if d <= r {
+                out[i..i + 4].copy_from_slice(&[225, 29, 29, 255]);
+            } else if d <= r + size * 0.05 {
+                out[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+    out
+}
+
+fn load_icon_from_asset() -> Option<image::DynamicImage> {
+""",
+     1, "Tray: draw the second icon"),
+    # ---- opening ApnaDesk again brings minimised windows back -----------------------
+    ("flutter/windows/runner/main.cpp",
+     "int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,\n",
+     """// ApnaDesk: remote sessions are other windows of the process that owns the main
+// window. Bring back the ones that are minimised, in front of the main window.
+static BOOL CALLBACK RestoreMinimized(HWND window, LPARAM owner) {
+  DWORD pid = 0;
+  ::GetWindowThreadProcessId(window, &pid);
+  if (pid == static_cast<DWORD>(owner) && ::IsWindowVisible(window) &&
+      ::IsIconic(window)) {
+    ::ShowWindow(window, SW_RESTORE);
+    ::SetForegroundWindow(window);
+  }
+  return TRUE;
+}
+
+int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+""",
+     1, "Windows: helper that restores minimised windows"),
+    ("flutter/windows/runner/main.cpp",
+     """        ::ShowWindow(hwnd, SW_NORMAL);
+        ::SetForegroundWindow(hwnd);
+      }
+      return EXIT_FAILURE;""",
+     """        ::ShowWindow(hwnd, SW_NORMAL);
+        ::SetForegroundWindow(hwnd);
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &pid);
+        ::EnumWindows(RestoreMinimized, static_cast<LPARAM>(pid));
+      }
+      return EXIT_FAILURE;""",
+     1, "Windows: the ApnaDesk icon brings minimised sessions back"),
 ]
 
 # (file, first line, first line AFTER the part, new text, label)
@@ -1467,6 +1789,9 @@ COPIES = [
     ("src/apnadesk_windows.rs", "src/apnadesk_windows.rs"),
     ("src/apnadesk_cursor.rs", "src/apnadesk_cursor.rs"),
     ("src/apnadesk_trust.rs", "src/apnadesk_trust.rs"),
+    ("src/apnadesk_ring.rs", "src/apnadesk_ring.rs"),
+    ("src/apnadesk_class_record.rs", "src/apnadesk_class_record.rs"),
+    ("src/apnadesk_webm.rs", "src/apnadesk_webm.rs"),
     ("src/apnadesk_trust_store.rs", "src/apnadesk_trust_store.rs"),
     ("aec3", "libs/apnadesk_aec3"),
     ("VERSION", "src/apnadesk_version.txt"),

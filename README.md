@@ -4,9 +4,10 @@ Free, open-source remote support and live classes for Windows 10 and 11 (64-bit)
 
 - **Remote support by ID.** The person being helped clicks Accept for each session. There is no password.
 - **Saved access, only if you want it.** The person being helped can tick "Always allow this technician" for up to 2 people they trust. It ends after 30 days unless they renew it, and they can remove it with one click. See [Stay safe](#stay-safe).
-- **Voice call and chat** during a session, with echo cancellation for people without a headset.
+- **Out of your way.** During a session the ApnaDesk windows are minimised. The ApnaDesk icon at the clock blinks for as long as someone is connected; click it to chat, record or disconnect.
+- **Voice call and chat** during a session. A call rings until you answer or decline, with echo cancellation for people without a headset.
 - **Recording.** Both people can record the session with both voices. Files go to `Videos\ApnaDesk` (.webm or .mkv). The person being helped sees when the other side records.
-- **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute or remove anyone. A class never gives control of a PC.
+- **Live Class.** Students join with the host's ApnaDesk ID. The host allows each student, shares a screen, and can mute, remove, or stop the camera of anyone. There is a class chat and a raise-hand button. Only the host sees student cameras and photos. The host can record the shared screen with their own voice; students are not in it. A class never gives control of a PC.
 - No accounts, no usage limits, no router settings.
 
 ## Download
@@ -26,7 +27,8 @@ Accept a session only from someone you know and are expecting. Never accept beca
 
 - Only the person at the PC can switch it on, from the session window. The technician's clicks do not reach ApnaDesk's own windows.
 - ApnaDesk checks a secret key of the technician's own PC, not the ID, so nobody can use it by copying an ID.
-- You see a notice and the session window each time, and every connection is in the log under **Saved access**.
+- You get a notice each time, the ApnaDesk icon at the clock blinks while they are connected, and every connection is in the log under **Saved access**.
+- After a restart, ApnaDesk starts with Windows as an icon at the clock. Saved access also reaches the Windows sign-in screen, but Windows still asks for its own password or PIN. Set one.
 - It covers the screen and the permissions you left on. Terminal, camera and port forwarding always ask.
 - A person who may use your mouse and keyboard can do what you can do on your PC. No setting changes that, so choose carefully.
 - It is not available in the Microsoft Store edition.
@@ -47,7 +49,7 @@ See [PRIVACY.md](PRIVACY.md).
 
 ## Uninstall
 
-Windows Settings > Apps > Installed apps > ApnaDesk > Uninstall. This also removes the ApnaDesk service and its firewall rule.
+Windows Settings > Apps > Installed apps > ApnaDesk > Uninstall. This also removes the ApnaDesk service, its start with Windows and its firewall rule.
 
 ## Code signing policy
 

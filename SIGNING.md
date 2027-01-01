@@ -29,7 +29,7 @@ Two free ways to get an ApnaDesk that Smart App Control accepts. They do not exc
 6. Test from the Store on a PC with Smart App Control on. Then make a public submission.
 7. Set the variable `STORE_URL` to the public page (`https://apps.microsoft.com/detail/...`). From then on, `ApnaDesk-Setup.exe` names that page when Windows blocks it.
 
-For the Store, version 0.1.7 becomes 1.1.7.0, because the Store does not accept a version that starts with 0.
+For the Store, version 0.1.8 becomes 1.1.8.0, because the Store does not accept a version that starts with 0.
 
 **Limits of the Store edition.** It has no Windows service: the technician cannot see or click Windows permission (UAC) prompts or the lock screen, and ApnaDesk does not start with Windows. The client clicks those prompts. Saved access is not available either: without the service there is no safe place for the list. The app says so. Do not install both editions on one PC.
 
@@ -82,9 +82,9 @@ Signing order (the workflow does this): app, DLLs and uninstaller, then build th
 
 > ApnaDesk helps you get computer help from someone you trust, and take part in live classes.
 >
-> Remote support: give your ApnaDesk ID to the person who helps you. Nobody can connect until you click Accept, and you click it for every session. There is no password. You can talk, chat and stop the session at any time.
+> Remote support: give your ApnaDesk ID to the person who helps you. Nobody can connect until you click Accept, and you click it for every session. There is no password. Calls ring like a phone. You can talk, chat, record and stop the session at any time.
 >
-> Live Class: a teacher shares a screen, voice and camera with up to 15 students. A class never gives control of a PC.
+> Live Class: a teacher shares the screen and voice with up to 15 students. Students can chat, raise a hand and show their camera to the teacher only. The teacher can record the lesson. A class never gives control of a PC.
 >
 > Accept a session only from someone you know and are expecting.
 >

@@ -6,12 +6,12 @@ ApnaDesk has no accounts, no adverts and no usage tracking.
 
 **Remote sessions:** screen, sound, chat, files and input are encrypted between the two PCs. They go directly where possible. Otherwise they pass through our relay, which cannot read them and does not store them.
 
-**Live Class:** screen, camera and voice pass through our class server so that it can send them to the class. They are encrypted on the way to and from the server. The server does not record or store them. The host sees each student's name and ApnaDesk ID. Students see names only, and only the host sees student cameras.
+**Live Class:** the host's screen and voice, and the students' voices and cameras, pass through our class server so that it can send them to the class. They are encrypted on the way to and from the server. The server does not record or store them. The host sees each student's name and ApnaDesk ID. Students see names only. Only the host sees student cameras and profile photos. Chat messages and photos are kept in the server's memory until the class ends, and are not written to its disk. If the host stopped a camera, the host can start it again in the same class; any other camera starts only when the student agrees. The host can record the shared screen with the host's voice. Students are told, and are not in the recording.
 
 If the class window has a problem, it sends a short error text with your ApnaDesk ID to the class server's log, so that it can be fixed. That log is limited in size and old lines are deleted.
 
 **Saved access:** if you tick "Always allow this technician", your PC stores that technician's public key, name, ApnaDesk ID, permissions and an end date. It also keeps a log of the last 200 events (saved, connected, ended, removed). Both stay on your PC and are deleted when you uninstall ApnaDesk. When a technician connects, their app sends its public key and a signature to the PC they connect to, not to our server.
 
-**On your PC:** settings, log files and recordings stay on your PC. A recording starts only when someone presses Record. It contains the screen and both voices. The person you allow to see your screen can record it, and ApnaDesk then shows you a notice. If you record, tell the other person. Uninstall ApnaDesk to stop using the service.
+**On your PC:** settings, log files and recordings stay on your PC. A recording starts only when someone presses Record. In a remote session it contains the screen and both voices. The person you allow to see your screen can record it, and ApnaDesk then shows you a notice. If you record, tell the other person. Uninstall ApnaDesk to stop using the service.
 
 Questions: open an issue in this repository.
