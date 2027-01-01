@@ -142,9 +142,9 @@ Future<bool> _warn(BuildContext context, String name, int days) async {
               line('For $days days this person can open this PC at any time '
                   'without asking you, also when you are away. They get the '
                   'permissions that are on now.'),
-              line('Say yes only to someone you know and trust. You will see '
-                  'this window each time, and you can remove access here with '
-                  'one click.'),
+              line('Say yes only to someone you know and trust. Each time you '
+                  'get a notice, and the ApnaDesk icon at the clock blinks. '
+                  'Click it to remove access with one click.'),
             ]),
       ),
       actions: [
@@ -175,7 +175,7 @@ class _CmAccessBarState extends State<CmAccessBar> {
   AccessStatus _now = AccessStatus.none();
   bool _busy = false;
   bool _noticed = false;
-  bool _wasMinimized = false;
+  bool _wasMinimized = true;
   String _problem = '';
 
   int get _conn => widget.client.id;
@@ -199,26 +199,29 @@ class _CmAccessBarState extends State<CmAccessBar> {
     _busy = true;
     try {
       final next = await AccessStatus.read();
-      if (next.viaSaved(_conn)) await _keepVisible(next);
+      if (next.knows(_conn)) await _watchWindow(next);
       if (mounted) setState(() => _now = next);
     } finally {
       _busy = false;
     }
   }
 
-  /// A session that nobody accepted just now must not be hidden by the
-  /// technician. The person at this PC can still minimise the window.
-  Future<void> _keepVisible(AccessStatus next) async {
+  /// Tells the client once that the session runs, because its window is minimised.
+  /// If the technician opened the window, it goes back: they cannot click in it, so
+  /// it would only cover the screen. A chat message or a question keeps it open.
+  Future<void> _watchWindow(AccessStatus next) async {
     if (!_noticed) {
       _noticed = true;
+      final kind = next.viaSaved(_conn) ? 'access' : 'session';
       await bind.mainGetCommon(
-          key: 'apnadesk-access-notice:${widget.client.name}');
+          key: 'apnadesk-$kind-notice:${widget.client.name}');
     }
-    var minimized = await windowManager.isMinimized();
-    if (minimized && !_wasMinimized && !next.localInput) {
-      await windowManager.restore();
+    final minimized = await windowManager.isMinimized();
+    if (!minimized &&
+        _wasMinimized &&
+        !next.localInput &&
+        !gFFI.chatModel.isShowCMSidePage) {
       await settleSessionWindow();
-      minimized = false;
     }
     _wasMinimized = minimized;
   }

@@ -19,19 +19,35 @@ Future<String> _status(bool isCm, String key) =>
 Future<void> voiceCommand(bool isCm, String command) =>
     bind.setVoiceCallInputDevice(isCm: isCm, device: 'apnadesk:$command');
 
-/// Brings the client's window back for an incoming call.
-Future<void> showIncomingCall() async {
-  if (await windowManager.isMinimized()) await windowManager.restore();
-  await windowManager.setAlignment(Alignment.topCenter);
-  await windowOnTop(null);
+bool _asks(Client c) =>
+    !c.disconnected && (!c.authorized || c.incomingVoiceCall);
+
+/// Accept or a call needs an answer: the session window comes to the front, also
+/// from the taskbar. Windows may refuse the focus, so it stays above all others.
+Future<void> askInSessionWindow() async {
+  if (!isWindows) return windowOnTop(null);
+  for (var i = 0; i < 6; i++) {
+    if (!gFFI.serverModel.clients.any(_asks)) return;
+    final minimized = await windowManager.isMinimized();
+    if (minimized) await windowManager.restore();
+    if (i == 0 || minimized) {
+      await windowManager.setAlwaysOnTop(true);
+      await windowOnTop(null);
+    }
+    // The window may still be starting, or minimising from a moment ago.
+    await Future.delayed(const Duration(milliseconds: 300));
+  }
 }
 
-/// After Accept the window goes to the corner but stays open: Record, Mute,
-/// chat and Disconnect are in it.
+/// Nobody waits for an answer: this window and the other ApnaDesk windows go to
+/// the taskbar. The icon at the clock blinks for as long as somebody is connected.
 Future<void> settleSessionWindow() async {
   if (!isWindows) return windowManager.minimize();
+  if (gFFI.serverModel.clients.any(_asks)) return;
   await windowManager.setAlwaysOnTop(false);
-  await windowManager.setAlignment(Alignment.bottomRight);
+  if (await windowManager.getOpacity() != 1) await windowManager.setOpacity(1);
+  await bind.mainGetCommon(key: 'apnadesk-windows:tuck');
+  await bind.mainGetCommon(key: 'apnadesk-windows:hide-app');
 }
 
 class CmVoiceCallBar extends StatefulWidget {
@@ -116,11 +132,7 @@ class _CmVoiceCallBarState extends State<CmVoiceCallBar> {
         _note('${widget.client.name} is calling you'),
         Row(children: [
           _button('Answer call', Icons.call_rounded, Colors.green.shade700,
-              () async {
-            bind.cmHandleIncomingVoiceCall(id: _id, accept: true);
-            // Stay visible for Mute and End, but out of the technician's way.
-            await windowManager.setAlignment(Alignment.bottomRight);
-          }),
+              () => bind.cmHandleIncomingVoiceCall(id: _id, accept: true)),
           _button('Decline', Icons.phone_disabled_rounded, Colors.redAccent,
               () => bind.cmHandleIncomingVoiceCall(id: _id, accept: false)),
         ]),
