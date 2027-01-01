@@ -16,6 +16,8 @@ use std::{
 struct Recording {
     file: File,
     path: PathBuf,
+    /// Not in the Videos folder, so the user needs the full path.
+    other: bool,
     last: Instant,
 }
 
@@ -27,21 +29,33 @@ fn now() -> std::sync::MutexGuard<'static, Option<Recording>> {
     NOW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Returns the file name.
-pub fn start(folder: &str) -> Result<String, String> {
+/// Returns the file name, or the full path when the Videos folder refused it.
+pub fn start(folders: &[PathBuf]) -> Result<String, String> {
     stop();
-    let folder = PathBuf::from(folder);
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let base = chrono::Local::now().format("Class %Y-%m-%d %H-%M-%S").to_string();
     let name = format!("{base}.webm");
-    let path = folder.join(&name);
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
+    let mut made = Err("No folder".to_owned());
+    for (n, folder) in folders.iter().enumerate() {
+        let path = folder.join(&name);
+        let file = std::fs::create_dir_all(folder)
+            .and_then(|_| File::options().write(true).create_new(true).open(&path));
+        match file {
+            Ok(file) => {
+                made = Ok((file, path, n > 0));
+                break;
+            }
+            Err(e) => {
+                log::error!("Class recording: {} refused: {e}", folder.display());
+                if n == 0 {
+                    made = Err(e.to_string());
+                }
+            }
+        }
+    }
+    let (file, path, other) = made?;
+    let name = if other { path.to_string_lossy().into_owned() } else { name };
     log::info!("Class recording started: {}", path.display());
-    *now() = Some(Recording { file, path, last: Instant::now() });
+    *now() = Some(Recording { file, path, other, last: Instant::now() });
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(5));
         let silent = match &*now() {
@@ -69,7 +83,8 @@ pub fn write(part: &[u8]) -> Result<(), String> {
 pub fn stop() -> Option<String> {
     let r = now().take()?;
     drop(r.file);
-    let name = r.path.file_name()?.to_string_lossy().into_owned();
+    let name = if r.other { r.path.as_os_str() } else { r.path.file_name()? };
+    let name = name.to_string_lossy().into_owned();
     if std::fs::metadata(&r.path).map_or(0, |m| m.len()) == 0 {
         std::fs::remove_file(&r.path).ok();
         return None;

@@ -13,7 +13,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
+    time::Instant,
 };
+
+#[path = "apnadesk_record_copy.rs"]
+mod copy;
+use copy::Outcome;
+static TROUBLES: Mutex<Option<copy::Troubles>> = Mutex::new(None);
 
 const GIVE_UP_SECS: u64 = 12;
 static WANTED: AtomicBool = AtomicBool::new(false);
@@ -112,48 +118,52 @@ pub fn command(cmd: &str) -> bool {
     true
 }
 
+/// Videos\ApnaDesk first. The others are for a PC where Windows refuses it.
+pub fn user_folders() -> Vec<PathBuf> {
+    let home = hbb_common::directories_next::UserDirs::new().map(|u| u.home_dir().to_owned());
+    copy::folders(crate::ui_interface::video_save_directory(false).into(), home)
+}
+
 /// In the user's own window: fetch finished files into Videos\ApnaDesk.
 fn collect() -> String {
     static BUSY: Mutex<()> = Mutex::new(());
     let Ok(_busy) = BUSY.try_lock() else {
         return String::new();
     };
-    let files = crate::ipc::get_config("apnadesk-record-files")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let Ok(Some(files)) = crate::ipc::get_config("apnadesk-record-files") else {
+        return String::new();
+    };
+    let files: Vec<&str> = files.lines().filter(|l| !l.is_empty()).collect();
+    let mut troubles = TROUBLES.lock().unwrap();
+    troubles.get_or_insert_with(Default::default).keep(&files);
+    let troubles = troubles.as_mut().unwrap();
+    let folders = user_folders();
     // The new path of each copied file, or "!" and the reason why it was not copied.
     let mut saved = Vec::new();
-    for from in files.lines().filter(|l| !l.is_empty()) {
-        match copy(Path::new(from)) {
-            Ok((to, name)) => {
+    for from in files {
+        if !troubles.due(from, Instant::now()) {
+            continue;
+        }
+        let path = Path::new(from);
+        match copy::deliver(path, &folders) {
+            Outcome::Saved(to) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
                 crate::ipc::set_config("voice-call-input", format!("apnadesk:record-collected={name}"))
                     .ok();
-                saved.push(to);
+                saved.push(to.to_string_lossy().into_owned());
             }
-            Err(e) => {
+            Outcome::Gone => {}
+            Outcome::Failed(e) => {
                 log::error!("Could not save the recording {from}: {e}");
-                saved.push(format!(
-                    "!The recording could not be copied to your Videos folder ({e}). It is still here: {from}"
-                ));
+                if troubles.failed(from, Instant::now()) {
+                    saved.push(format!(
+                        "!The recording could not be copied to your folders ({e}). Nothing is lost, and ApnaDesk tries again later. It is here: {from}"
+                    ));
+                }
             }
         }
     }
     saved.join("\n")
-}
-
-fn copy(from: &Path) -> std::io::Result<(String, String)> {
-    let name = from
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let dir = PathBuf::from(crate::ui_interface::video_save_directory(false));
-    std::fs::create_dir_all(&dir)?;
-    let to = dir.join(&name);
-    let part = dir.join(format!("{name}.{}.part", std::process::id()));
-    std::fs::copy(from, &part)?;
-    std::fs::rename(&part, &to)?;
-    Ok((to.to_string_lossy().into_owned(), name))
 }
 
 pub fn status(key: &str) -> Option<String> {

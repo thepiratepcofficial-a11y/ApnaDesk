@@ -6,7 +6,7 @@ use std::{path::Path, sync::Mutex};
 use winapi::{
     shared::{
         minwindef::{BOOL, DWORD, LPARAM, TRUE},
-        windef::{HWND, RECT},
+        windef::{HWND, POINT, RECT},
     },
     um::{
         handleapi::CloseHandle,
@@ -23,7 +23,10 @@ static HIDDEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub fn act(action: &str) {
     match action {
         // Everything, the class window too: the host shares the screen.
-        "hide" => hide(true),
+        "hide" => {
+            hide(true);
+            hide_browser_bar();
+        }
         "show" => show(false),
         // A session or a class begins: only the other ApnaDesk windows.
         "hide-app" => hide(false),
@@ -93,18 +96,53 @@ pub fn class_window_open() -> bool {
     ours().iter().any(|(_, class)| *class)
 }
 
-/// Opens the session window, for a click on the tray icon.
-pub fn open_session_window() -> bool {
+/// Can the user see this window, or is it behind others? A click on the tray icon takes
+/// the focus away, so the active window says nothing here.
+unsafe fn in_front(window: HWND) -> bool {
+    let mut r: RECT = std::mem::zeroed();
+    if IsWindowVisible(window) == 0 || IsIconic(window) != 0 || GetWindowRect(window, &mut r) == 0 {
+        return false;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let seen = [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)]
+        .iter()
+        .filter(|(x, y)| {
+            let at = WindowFromPoint(POINT { x: r.left + w * x / 4, y: r.top + h * y / 4 });
+            !at.is_null() && GetAncestor(at, GA_ROOT) == window
+        })
+        .count();
+    seen >= 3
+}
+
+/// A click on the tray icon during a session: opens the session window, or minimises
+/// it when it is open. False when there is none.
+pub fn toggle_session_window() -> bool {
     let found = ours()
         .into_iter()
         .find(|(w, class)| !class && unsafe { is_session_window(&title(*w)) });
     if let Some((w, _)) = found {
         unsafe {
-            ShowWindow(w, SW_RESTORE);
-            SetForegroundWindow(w);
+            if in_front(w) {
+                minimise(w);
+            } else {
+                ShowWindow(w, SW_RESTORE);
+                SetForegroundWindow(w);
+            }
         }
     }
     found.is_some()
+}
+
+/// A click on the tray icon while the main window is open: closes it to the icon, like
+/// its X. False when it is not open or not in front, so the caller opens it.
+pub fn close_main_window() -> bool {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let class = wide(crate::platform::FLUTTER_RUNNER_WIN32_WINDOW_CLASS);
+    let name = wide(&crate::get_app_name());
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), name.as_ptr());
+        !window.is_null() && in_front(window) && PostMessageW(window, WM_CLOSE, 0, 0) != 0
+    }
 }
 
 /// Lower-case file name of the program that owns a window.
@@ -135,10 +173,77 @@ unsafe fn title(window: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// The class page, in Edge or Chrome. The browser's own "is sharing your screen"
-/// bar has another title and stays, because "Stop sharing" is on it.
+/// The class page, in Edge or Chrome.
 fn is_class_window(program: &str, title: &str) -> bool {
     matches!(program, "msedge.exe" | "chrome.exe") && title.contains("Live Class")
+}
+
+/// The browser puts a bar "... is sharing your screen | Stop sharing | Hide" on the
+/// screen: always on top, in the middle of the lower edge, wide and low. Its title
+/// depends on the language, so it is known by its place. Sizes are in pixels.
+fn is_browser_bar(bar: &RECT, area: &RECT) -> bool {
+    let (w, h) = (bar.right - bar.left, bar.bottom - bar.top);
+    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+    let off_centre = ((bar.left + bar.right) - (area.left + area.right)).abs() / 2;
+    h > 0 && w >= h * 3 && h * 100 <= ah * 14 && off_centre * 100 <= aw * 4
+        && (area.bottom - bar.bottom).abs() * 100 <= ah * 6
+}
+
+/// Does what "Hide" on that bar does, so it is not in the recording and not on the
+/// students' screens. Only for the browser process of the class window. The host
+/// stops with "Stop sharing" in the class window.
+fn hide_browser_bar() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::{sync::atomic::Ordering::SeqCst, time::{Duration, Instant}};
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let start = Instant::now();
+        let mut hidden = 0;
+        // The bar can come a moment after the share has started.
+        while start.elapsed() < Duration::from_secs(15) {
+            for bar in unsafe { browser_bars() } {
+                unsafe { ShowWindowAsync(bar, SW_HIDE) };
+                hidden += 1;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if hidden == 0 {
+            log::warn!("The browser's sharing bar was not found");
+        } else {
+            log::info!("The browser's sharing bar is hidden");
+        }
+        BUSY.store(false, SeqCst);
+    });
+}
+
+unsafe fn browser_bars() -> Vec<HWND> {
+    let owner = |w: HWND| {
+        let mut pid: DWORD = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        pid
+    };
+    let classes: Vec<HWND> = ours().into_iter().filter(|(_, c)| *c).map(|(w, _)| w).collect();
+    let browsers: Vec<DWORD> = classes.iter().map(|w| owner(*w)).collect();
+    top_windows()
+        .into_iter()
+        .filter(|w| {
+            if IsWindowVisible(*w) == 0
+                || classes.contains(w)
+                || !browsers.contains(&owner(*w))
+                || GetWindowLongW(*w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+            {
+                return false;
+            }
+            let mut bar: RECT = std::mem::zeroed();
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            GetWindowRect(*w, &mut bar) != 0
+                && GetMonitorInfoW(MonitorFromWindow(*w, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+                && is_browser_bar(&bar, &info.rcWork)
+        })
+        .collect()
 }
 
 fn top_windows() -> Vec<HWND> {
@@ -249,6 +354,13 @@ mod tests {
         assert!(is_class_window("msedge.exe", "ApnaDesk Live Class"));
         assert!(is_class_window("chrome.exe", "(2) wants to join - Live Class"));
         assert!(!is_class_window("msedge.exe", "127.0.0.1:38471 is sharing your screen."));
+        let area = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let at = |left, top, right, bottom| is_browser_bar(&RECT { left, top, right, bottom }, &area);
+        assert!(at(700, 992, 1220, 1040)); // the bar
+        assert!(at(560, 950, 1360, 1036)); // large text
+        assert!(!at(1500, 900, 1900, 1030)); // a notice in the corner
+        assert!(!at(600, 300, 1320, 400)); // a question in the middle
+        assert!(!at(800, 700, 1120, 1040)); // a menu
         assert!(!is_class_window("notepad.exe", "Live Class notes"));
         assert_eq!(file_name("C:\\Program Files\\ApnaDesk\\ApnaDesk.exe"), "apnadesk.exe");
     }

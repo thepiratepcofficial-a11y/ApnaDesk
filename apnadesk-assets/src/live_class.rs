@@ -197,7 +197,7 @@ fn control(action: &'static str, data: &[u8]) -> Answer {
     let _ = data;
     match action {
         #[cfg(windows)]
-        "rec-start" => answer(record::start(&crate::ui_interface::video_save_directory(false))),
+        "rec-start" => answer(record::start(&crate::apnadesk_record::user_folders())),
         #[cfg(windows)]
         "rec-data" => answer(record::write(data).map(|_| String::new())),
         #[cfg(windows)]
