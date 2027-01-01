@@ -147,6 +147,8 @@ begin
     Exit;
   end;
   // The running service locks ApnaDesk.exe and its DLLs, so stop it first.
+  // Windows would start a service that is ended below again, in the middle of the copy.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'failure ApnaDesk reset= 0 actions= ""', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\net.exe'), 'stop ApnaDesk', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ApnaDesk.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(1000);
@@ -160,7 +162,11 @@ begin
   if CurStep <> ssPostInstall then Exit;
   Started := Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--install-service', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Log('Service: started=' + IntToStr(Ord(Started)) + ' code=' + IntToStr(Code));
-  if Started and (Code = 0) then Exit;
+  if Started and (Code = 0) then begin
+    // Only the icon at the clock. The window opens after "Finish", if its box is ticked.
+    ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExeName}'), '--tray', '', SW_SHOWNORMAL, ewNoWait, Code);
+    Exit;
+  end;
   Blocked := True;
   if IsPolicyCode(Code) or (Started and (Code = 1)) then
     SuppressibleMsgBox(BlockedText(Code) + #13#10#13#10 + 'You can remove ApnaDesk in Settings > Apps.', mbError, MB_OK, IDOK)
