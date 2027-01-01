@@ -64,6 +64,9 @@ Root: HKLM; Subkey: "Software\ApnaDesk\InstallState\ApnaDesk"; ValueType: string
 [Icons]
 Name: "{group}\ApnaDesk"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\ApnaDesk"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+; After each sign-in ApnaDesk starts only as the icon at the clock, without a window.
+; Same name as the shortcut that the app itself makes, so there is never a second one.
+Name: "{commonstartup}\ApnaDesk Tray"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--tray"
 
 [Run]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ApnaDesk Service"""; Flags: runhidden waituntilterminated
