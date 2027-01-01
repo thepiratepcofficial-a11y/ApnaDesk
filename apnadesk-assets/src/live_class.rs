@@ -95,9 +95,10 @@ async fn start(host: bool, host_id: &str) -> ResultType<()> {
     tunnel.serve(listener).await
 }
 
-/// The class window cannot move other windows, so it asks this small local
-/// service: "hide" while the screen is shared, "show" afterwards, and "flash"
-/// when a student waits. Only the class page with the key can use it.
+/// The class window cannot move other windows or write files, so it asks this
+/// small local service: to minimise and restore ApnaDesk windows, to blink when
+/// somebody needs the host, and to save the host's recording in Videos\ApnaDesk.
+/// Only the class page with the key can use it.
 async fn start_control(page_port: u16) -> (u16, String) {
     let key: String = sodiumoxide::randombytes::randombytes(16)
         .iter()
@@ -112,36 +113,30 @@ async fn start_control(page_port: u16) -> (u16, String) {
         while let Ok((mut stream, _)) = listener.accept().await {
             let expected = expected.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let mut len = 0;
-                let read = async {
-                    while len < buf.len() && !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
-                        match stream.read(&mut buf[len..]).await {
-                            Ok(n) if n > 0 => len += n,
-                            _ => break,
-                        }
-                    }
-                };
-                if tokio::time::timeout(std::time::Duration::from_secs(5), read)
-                    .await
-                    .is_err()
-                {
+                let mut buf = Vec::new();
+                let Some(end) = read_head(&mut stream, &mut buf).await else {
                     return;
-                }
-                let head = String::from_utf8_lossy(&buf[..len]).into_owned();
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
                 let origin = page_origin(&head, page_port);
                 let action = origin.as_ref().and_then(|_| control_action(&head, &expected));
-                let status = match action {
+                let (status, text) = match action {
                     Some(action) => {
-                        #[cfg(windows)]
-                        crate::apnadesk_windows::act(action);
-                        "204 No Content"
+                        // Read the rest only after the key was checked.
+                        let Some(data) = read_body(&mut stream, &head, buf.split_off(end)).await
+                        else {
+                            return;
+                        };
+                        tokio::task::spawn_blocking(move || control(action, &data))
+                            .await
+                            .unwrap_or(("500 Internal Server Error", String::new()))
                     }
-                    None => "403 Forbidden",
+                    None => ("403 Forbidden", String::new()),
                 };
                 let answer = format!(
-                    "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    origin.unwrap_or_else(|| "null".into())
+                    "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    origin.unwrap_or_else(|| "null".into()),
+                    text.len()
                 );
                 stream.write_all(answer.as_bytes()).await.ok();
                 stream.shutdown().await.ok();
@@ -149,6 +144,82 @@ async fn start_control(page_port: u16) -> (u16, String) {
         }
     });
     (port, key)
+}
+
+type Answer = (&'static str, String);
+
+/// Runs one request of the class page.
+fn control(action: &'static str, data: &[u8]) -> Answer {
+    #[cfg(windows)]
+    use crate::apnadesk_class_record as record;
+    let _ = data;
+    match action {
+        #[cfg(windows)]
+        "rec-start" => answer(record::start(&crate::ui_interface::video_save_directory(false))),
+        #[cfg(windows)]
+        "rec-data" => answer(record::write(data).map(|_| String::new())),
+        #[cfg(windows)]
+        "rec-stop" => answer(Ok(record::stop().unwrap_or_default())),
+        _ => {
+            #[cfg(windows)]
+            crate::apnadesk_windows::act(action);
+            answer(Ok(String::new()))
+        }
+    }
+}
+
+fn answer(result: Result<String, String>) -> Answer {
+    match result {
+        Ok(text) => ("200 OK", text),
+        Err(e) => {
+            log::error!("Live class: {e}");
+            ("500 Internal Server Error", e)
+        }
+    }
+}
+
+const READ_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_HEAD: usize = 8192;
+/// A part of a recording is far smaller: it holds 2 seconds.
+const MAX_BODY: usize = 64 << 20;
+
+/// Reads until the empty line and returns where it ends.
+async fn read_head(stream: &mut (impl AsyncReadExt + Unpin), buf: &mut Vec<u8>) -> Option<usize> {
+    let read = async {
+        loop {
+            if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Some(at + 4);
+            }
+            let mut part = [0u8; 4096];
+            match stream.read(&mut part).await {
+                Ok(n) if n > 0 && buf.len() < MAX_HEAD => buf.extend(&part[..n]),
+                _ => return None,
+            }
+        }
+    };
+    tokio::time::timeout(READ_TIME, read).await.ok().flatten()
+}
+
+async fn read_body(
+    stream: &mut (impl AsyncReadExt + Unpin),
+    head: &str,
+    mut data: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let len = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(Some(0), |(_, v)| v.trim().parse::<usize>().ok())?;
+    if len > MAX_BODY || data.len() > len {
+        return None;
+    }
+    let have = data.len();
+    data.resize(len, 0);
+    tokio::time::timeout(READ_TIME * 4, stream.read_exact(&mut data[have..]))
+        .await
+        .ok()?
+        .ok()?;
+    Some(data)
 }
 
 /// The Origin header, if it is our own class page: 127.0.0.1 or r1.localhost,
@@ -178,12 +249,11 @@ fn control_action(head: &str, key: &str) -> Option<&'static str> {
     if given != key {
         return None;
     }
-    match action {
-        "hide" => Some("hide"),
-        "show" => Some("show"),
-        "flash" => Some("flash"),
-        _ => None,
-    }
+    [
+        "hide", "show", "hide-app", "show-class", "flash", "rec-start", "rec-data", "rec-stop",
+    ]
+    .into_iter()
+    .find(|a| *a == action)
 }
 
 fn escape(s: &str) -> String {
@@ -263,7 +333,10 @@ mod tests {
         }
         assert_eq!(control_action(&head("x", "hide/k"), "k"), Some("hide"));
         assert_eq!(control_action(&head("x", "hide/z"), "k"), None);
-        assert_eq!(control_action(&head("x", "delete/k"), "k"), None);
+        assert_eq!(control_action(&head("x", "rec-data/k"), "k"), Some("rec-data"));
+        for other in ["delete/k", "tuck/k", "rec-start/", "rec-start/k/../x"] {
+            assert_eq!(control_action(&head("x", other), "k"), None, "{other}");
+        }
         assert_eq!(control_action("GET /hide/k HTTP/1.1\r\n\r\n", "k"), None);
     }
 }

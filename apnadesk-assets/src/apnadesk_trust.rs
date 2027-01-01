@@ -20,7 +20,10 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -150,8 +153,7 @@ pub fn proven_key(lr: &LoginRequest, nonce: &[u8], secured: bool) -> String {
 
 /// The saved permissions, when this login needs no Accept.
 pub fn allow(key: &str, lr: &LoginRequest) -> Option<Perms> {
-    // With nobody signed in to Windows there is no window to show the session in.
-    if key.is_empty() || !unavailable().is_empty() || crate::platform::is_prelogin() {
+    if key.is_empty() || !unavailable().is_empty() {
         return None;
     }
     {
@@ -187,9 +189,49 @@ pub fn opened(conn: i32, key: &str, lr: &LoginRequest, perms: Perms, via_saved: 
     };
     if via_saved {
         let kind = if session.remote { "Connected" } else { "File transfer" };
-        note(&format!("{kind} with saved access: {}", who(&session.name, &session.id)));
+        // After a restart. Windows still asks for its own password or PIN.
+        let place = if crate::platform::is_prelogin() { " at the Windows sign-in screen" } else { "" };
+        note(&format!("{kind} with saved access{place}: {}", who(&session.name, &session.id)));
     }
     SESSIONS.lock().unwrap().insert(conn, session);
+    keep_tray_icon();
+}
+
+/// The blinking icon at the clock tells the client that somebody is connected, so
+/// it must be there during every session, also after the sign-in or if it was ended.
+fn keep_tray_icon() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if !crate::is_server() || RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        if !crate::check_process("--tray", false) && !crate::platform::is_prelogin() {
+            if let Err(e) = crate::platform::run_as_user(vec!["--tray"]) {
+                log::warn!("The icon at the clock did not start: {e}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(10));
+        prune();
+        if SESSIONS.lock().unwrap().is_empty() {
+            RUNNING.store(false, Ordering::SeqCst);
+            // A session may have started between the two lines above.
+            if SESSIONS.lock().unwrap().is_empty() || RUNNING.swap(true, Ordering::SeqCst) {
+                return;
+            }
+        }
+    });
+}
+
+/// How many people are in now. The icon at the clock blinks for them.
+pub fn people() -> usize {
+    crate::server::AUTHED_CONNS.lock().unwrap().len()
+}
+
+/// Whether the newest login needs no Accept, so its window can start minimised.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+pub fn set_quiet(on: bool) {
+    QUIET.store(on, Ordering::SeqCst);
 }
 
 /// The client changed a permission. For a saved technician that is kept.
@@ -400,11 +442,19 @@ pub fn status(key: &str) -> Option<String> {
     if let Some(name) = key.strip_prefix("apnadesk-access-notice:") {
         crate::apnadesk_windows::notify(
             "Connected with saved access",
-            &format!("{} is connected to this PC. Use the ApnaDesk window to end it.", clean(name)),
+            &format!("{} is connected to this PC. Click the blinking ApnaDesk icon to see or end it.", clean(name)),
+        );
+        return Some(String::new());
+    }
+    if let Some(name) = key.strip_prefix("apnadesk-session-notice:") {
+        crate::apnadesk_windows::notify(
+            "Session started",
+            &format!("{} is connected. Click the blinking ApnaDesk icon to chat, record or disconnect.", clean(name)),
         );
         return Some(String::new());
     }
     match key {
+        "apnadesk-access-quiet" => Some(if QUIET.load(Ordering::SeqCst) { "Y" } else { "N" }.into()),
         "apnadesk-access" => Some(overview()),
         "apnadesk-access-log" => Some(std::fs::read_to_string(log_path()).unwrap_or_default()),
         _ => None,

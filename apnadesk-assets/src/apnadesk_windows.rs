@@ -1,12 +1,12 @@
-//! ApnaDesk: clears our own windows from the desktop while the host shares the
-//! screen in a Live Class, and brings them back afterwards.
+//! ApnaDesk: takes our own windows out of the way during a session or a Live
+//! Class, and brings them back afterwards.
 
 use hbb_common::log;
 use std::{path::Path, sync::Mutex};
 use winapi::{
     shared::{
         minwindef::{BOOL, DWORD, LPARAM, TRUE},
-        windef::HWND,
+        windef::{HWND, RECT},
     },
     um::{
         handleapi::CloseHandle,
@@ -22,11 +22,85 @@ static HIDDEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub fn act(action: &str) {
     match action {
-        "hide" => hide(),
-        "show" => show(),
+        // Everything, the class window too: the host shares the screen.
+        "hide" => hide(true),
+        "show" => show(false),
+        // A session or a class begins: only the other ApnaDesk windows.
+        "hide-app" => hide(false),
+        "show-class" => show(true),
         "flash" => flash(),
+        "tuck" => tuck(),
         _ => {}
     }
+}
+
+/// The session window ("--cm").
+fn is_session_window(title: &str) -> bool {
+    title.ends_with(" - Connection Manager")
+}
+
+/// Minimises a window. The active one must hand over the focus: if it stays active
+/// while minimised, a click on its taskbar button minimises it again and it never
+/// comes back.
+unsafe fn minimise(window: HWND) {
+    let how = if GetForegroundWindow() == window {
+        SW_MINIMIZE
+    } else {
+        SW_SHOWMINNOACTIVE
+    };
+    ShowWindowAsync(window, how);
+}
+
+/// Minimises this process's session window, also when it was not visible yet. It
+/// keeps its taskbar button and opens again at the bottom right.
+fn tuck() {
+    for w in top_windows() {
+        unsafe {
+            let mut pid: DWORD = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid != std::process::id() || !is_session_window(&title(w)) {
+                continue;
+            }
+            let mut place: WINDOWPLACEMENT = std::mem::zeroed();
+            place.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let mut area: RECT = std::mem::zeroed();
+            if GetWindowPlacement(w, &mut place) == 0
+                || SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut _ as _, 0) == 0
+            {
+                minimise(w);
+                continue;
+            }
+            let r = place.rcNormalPosition;
+            let (width, height) = (r.right - r.left, r.bottom - r.top);
+            place.rcNormalPosition = RECT {
+                left: area.right - width,
+                top: area.bottom - height,
+                right: area.right,
+                bottom: area.bottom,
+            };
+            place.flags = 0;
+            place.showCmd = if GetForegroundWindow() == w {
+                SW_MINIMIZE
+            } else {
+                SW_SHOWMINNOACTIVE
+            } as u32;
+            SetWindowPlacement(w, &place);
+        }
+    }
+}
+
+/// Opens the session window, for a click on the tray icon.
+pub fn open_session_window() -> bool {
+    let found = ours()
+        .into_iter()
+        .find(|(w, class)| !class && unsafe { is_session_window(&title(*w)) });
+    if let Some((w, _)) = found {
+        unsafe {
+            ShowWindow(w, SW_RESTORE);
+            SetForegroundWindow(w);
+        }
+    }
+    found.is_some()
 }
 
 /// Lower-case file name of the program that owns a window.
@@ -63,22 +137,27 @@ fn is_class_window(program: &str, title: &str) -> bool {
     matches!(program, "msedge.exe" | "chrome.exe") && title.contains("Live Class")
 }
 
-fn ours() -> Vec<(HWND, bool)> {
+fn top_windows() -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, list: LPARAM) -> BOOL {
-        if IsWindowVisible(window) != 0 {
-            (*(list as *mut Vec<HWND>)).push(window);
-        }
+        (*(list as *mut Vec<HWND>)).push(window);
         TRUE
     }
     let mut all: Vec<HWND> = Vec::new();
     unsafe {
         EnumWindows(Some(each), &mut all as *mut _ as LPARAM);
     }
+    all
+}
+
+/// Our visible windows, and whether each one is the class window.
+fn ours() -> Vec<(HWND, bool)> {
     let me = std::env::current_exe()
         .ok()
         .and_then(|p| Path::new(&p).to_str().map(file_name))
         .unwrap_or_default();
-    all.into_iter()
+    top_windows()
+        .into_iter()
+        .filter(|w| unsafe { IsWindowVisible(*w) != 0 })
         .filter_map(|w| unsafe {
             let program = program(w);
             let title = title(w);
@@ -89,24 +168,35 @@ fn ours() -> Vec<(HWND, bool)> {
         .collect()
 }
 
-fn hide() {
+fn hide(class_too: bool) {
     let mut hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
-    for (w, _) in ours() {
+    for (w, class) in ours() {
         unsafe {
+            // The session window has its own rules: it may be asking for Accept.
+            if (class && !class_too) || (!class && is_session_window(&title(w))) {
+                continue;
+            }
             if IsIconic(w) == 0 {
-                ShowWindowAsync(w, SW_SHOWMINNOACTIVE);
+                minimise(w);
                 if !hidden.contains(&(w as usize)) {
                     hidden.push(w as usize);
                 }
             }
         }
     }
-    log::info!("Live class: {} window(s) minimised", hidden.len());
+    log::info!("{} ApnaDesk window(s) minimised", hidden.len());
 }
 
-fn show() {
-    let list = std::mem::take(&mut *HIDDEN.lock().unwrap_or_else(|e| e.into_inner()));
+fn show(class_only: bool) {
     let class = ours().into_iter().find(|(_, class)| *class).map(|(w, _)| w as usize);
+    let list: Vec<usize> = {
+        let mut hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (now, later) = std::mem::take(&mut *hidden)
+            .into_iter()
+            .partition(|w| !class_only || Some(*w) == class);
+        *hidden = later;
+        now
+    };
     // Back to front, and the class window last, so it ends on top.
     let order = list
         .iter()
@@ -118,7 +208,9 @@ fn show() {
         unsafe {
             // Leave a window alone if the host opened or closed it meanwhile.
             if IsWindow(w) != 0 && IsIconic(w) != 0 {
-                ShowWindowAsync(w, SW_RESTORE);
+                // Without a class the user may be typing somewhere else by now.
+                let how = if class.is_some() { SW_RESTORE } else { SW_SHOWNOACTIVATE };
+                ShowWindowAsync(w, how);
             }
         }
     }
@@ -147,7 +239,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_the_class_window_only() {
+    fn finds_the_right_window() {
+        assert!(is_session_window("ApnaDesk - Connection Manager"));
+        assert!(!is_session_window("ApnaDesk"));
         assert!(is_class_window("msedge.exe", "ApnaDesk Live Class"));
         assert!(is_class_window("chrome.exe", "(2) wants to join - Live Class"));
         assert!(!is_class_window("msedge.exe", "127.0.0.1:38471 is sharing your screen."));
@@ -156,7 +250,7 @@ mod tests {
     }
 }
 
-/// A notice at the clock. Used when someone connects without a new Accept.
+/// A notice at the clock.
 pub fn notify(title: &str, text: &str) {
     let (title, text) = (title.to_owned(), text.to_owned());
     std::thread::spawn(move || unsafe { balloon(&title, &text) });
@@ -202,7 +296,7 @@ unsafe fn balloon(title: &str, text: &str) {
     data.uID = 1;
     data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
     data.hIcon = icon;
-    data.dwInfoFlags = NIIF_WARNING;
+    data.dwInfoFlags = NIIF_INFO;
     copy_text(&mut data.szTip, "ApnaDesk");
     copy_text(&mut data.szInfoTitle, title);
     copy_text(&mut data.szInfo, text);

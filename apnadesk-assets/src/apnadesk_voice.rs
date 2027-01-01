@@ -218,6 +218,10 @@ pub fn status(key: &str) -> Option<String> {
             Some(if hbb_common::apnadesk_tunnel::is_set_up() { "Y" } else { "N" }.into())
         }
         "apnadesk-version" => Some(APP_VERSION.trim().into()),
+        "apnadesk-windows:hide-app" | "apnadesk-windows:show" | "apnadesk-windows:tuck" => {
+            crate::apnadesk_windows::act(key.rsplit(':').next().unwrap_or_default());
+            Some(String::new())
+        }
         _ => crate::apnadesk_trust::status(key).or_else(|| crate::apnadesk_record::status(key)),
     }
 }
