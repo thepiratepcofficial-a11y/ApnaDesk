@@ -4,7 +4,7 @@
 
 use hbb_common::{
     anyhow::{anyhow, bail},
-    apnadesk_tunnel::{is_set_up, Tunnel},
+    apnadesk_tunnel::{is_set_up, Reason, Tunnel, Unreachable},
     base64::{engine::general_purpose::STANDARD, Engine as _},
     config::{Config, RENDEZVOUS_SERVERS},
     log,
@@ -56,15 +56,9 @@ async fn start(host: bool, host_id: &str) -> ResultType<()> {
         bail!("This version was built without a class server.");
     }
     let tunnel = Tunnel::new(RENDEZVOUS_SERVERS[0])?;
-    let nonce = tunnel.challenge().await.map_err(|e| {
-        log::error!("Live class challenge: {e:#}");
-        anyhow!("The class server cannot be reached. Check your internet and try again.")
-    })?;
-    let request = format!("{SIGN_REQUEST}{nonce}");
-    let answer = crate::ipc::get_config_async(&request, 3_000)
+    let nonce = first_challenge(&tunnel).await?;
+    let answer = sign(&nonce)
         .await
-        .ok()
-        .flatten()
         .ok_or_else(|| anyhow!("Open ApnaDesk, wait until it shows \"Ready\", then try again."))?;
     let mut parts = answer.split(',');
     let (id, pk, sig) = (
@@ -92,12 +86,53 @@ async fn start(host: bool, host_id: &str) -> ResultType<()> {
         control_key
     );
     open_window(&url)?;
-    tunnel.serve(listener).await
+    tunnel.serve(listener, window_open).await
+}
+
+/// The class window opens on a page of the class server, so this must work first.
+async fn first_challenge(tunnel: &Tunnel) -> ResultType<String> {
+    const TRIES: u64 = 3;
+    let mut tried = 0;
+    loop {
+        let e = match tunnel.challenge().await {
+            Ok(nonce) => return Ok(nonce),
+            Err(e) => e,
+        };
+        tried += 1;
+        log::error!("Live class challenge {tried}: {e:#}");
+        let reason = e
+            .downcast_ref::<Unreachable>()
+            .map_or(Reason::Other, |u| u.reason);
+        if tried == TRIES || reason == Reason::Clock {
+            bail!("{}", reason.text());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(tried * 2)).await;
+    }
+}
+
+/// Asks the process that owns the device key. It may still be starting.
+async fn sign(nonce: &str) -> Option<String> {
+    let request = format!("{SIGN_REQUEST}{nonce}");
+    for wait in [0, 1, 2, 3] {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        if let Ok(Some(answer)) = crate::ipc::get_config_async(&request, 3_000).await {
+            return Some(answer);
+        }
+    }
+    None
+}
+
+fn window_open() -> bool {
+    #[cfg(windows)]
+    return crate::apnadesk_windows::class_window_open();
+    #[cfg(not(windows))]
+    false
 }
 
 /// The class window cannot move other windows or write files, so it asks this
 /// small local service: to minimise and restore ApnaDesk windows, to blink when
-/// somebody needs the host, and to save the host's recording in Videos\ApnaDesk.
+/// somebody needs the host, to save the host's recording in Videos\ApnaDesk, and to
+/// sign in again.
 /// Only the class page with the key can use it.
 async fn start_control(page_port: u16) -> (u16, String) {
     let key: String = sodiumoxide::randombytes::randombytes(16)
@@ -127,9 +162,16 @@ async fn start_control(page_port: u16) -> (u16, String) {
                         else {
                             return;
                         };
-                        tokio::task::spawn_blocking(move || control(action, &data))
-                            .await
-                            .unwrap_or(("500 Internal Server Error", String::new()))
+                        if action == "sign" {
+                            // A new login for the same window, for example after the
+                            // laptop was asleep. Only this PC's own ID can be signed.
+                            let nonce = String::from_utf8_lossy(&data).into_owned();
+                            answer(sign(&nonce).await.ok_or("ApnaDesk is not ready.".into()))
+                        } else {
+                            tokio::task::spawn_blocking(move || control(action, &data))
+                                .await
+                                .unwrap_or(("500 Internal Server Error", String::new()))
+                        }
                     }
                     None => ("403 Forbidden", String::new()),
                 };
@@ -251,6 +293,7 @@ fn control_action(head: &str, key: &str) -> Option<&'static str> {
     }
     [
         "hide", "show", "hide-app", "show-class", "flash", "rec-start", "rec-data", "rec-stop",
+        "sign",
     ]
     .into_iter()
     .find(|a| *a == action)

@@ -98,7 +98,17 @@ fn now() -> i64 {
 /// `Err` means the list could not be written.
 fn with_store<T>(change: impl FnOnce(&mut Store) -> (T, bool)) -> std::io::Result<T> {
     let _held = FILE.lock().unwrap();
-    let mut store = Store::parse(&std::fs::read_to_string(store_path()).unwrap_or_default());
+    let text = match std::fs::read_to_string(store_path()) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // Another program may hold the file for a moment. An empty list here could
+        // replace the real one at the next save.
+        Err(e) => {
+            log::error!("Saved access: the list was not read: {e}");
+            return Err(e);
+        }
+    };
+    let mut store = Store::parse(&text);
     let expired = store.tick(now());
     for e in &expired {
         note(&format!("Saved access ran out: {}", who(&e.name, &e.id)));

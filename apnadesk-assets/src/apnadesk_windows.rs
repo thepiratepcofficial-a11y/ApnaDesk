@@ -89,6 +89,10 @@ fn tuck() {
     }
 }
 
+pub fn class_window_open() -> bool {
+    ours().iter().any(|(_, class)| *class)
+}
+
 /// Opens the session window, for a click on the tray icon.
 pub fn open_session_window() -> bool {
     let found = ours()
