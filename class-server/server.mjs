@@ -17,7 +17,7 @@ import { createRelay, parsePorts, splitter } from './relay.mjs';
 
 const env = process.env;
 const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
-const VERSION = '0.1.9';
+const VERSION = '0.3.0';
 const LK_KEY = need('LIVEKIT_API_KEY');
 const LK_SECRET = need('LIVEKIT_API_SECRET');
 const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
@@ -194,6 +194,8 @@ async function lostStudent(s) {
   m.status = 'lost';
 }
 
+// Does the host's screen arrive? '' = nothing to see now, away = the class window is minimised.
+const SHARE = new Set(['off', 'on', 'still']), SEES = new Set(['', 'yes', 'wait', 'no', 'away']);
 const checked = { at: 0, result: null };
 const api = {
   async 'host/start'(s, b) {
@@ -205,6 +207,7 @@ const api = {
       hostName: cleanName(b.name) || 'Host', title: cleanName(b.title) || 'Live class',
       started: now(), waiting: new Map(), members: new Map(), banned: new Set(), sockets: new Map(), ended: '',
       chat: [], chatNumber: 0, recording: false,
+      share: 'off', // what the host's window says: off | on | still (Windows gives it no new picture)
       approved: new Map(), // student ID -> who the host let in; for a way back after a lost connection
     };
     await livekit('CreateRoom', { name: c.room, empty_timeout: 300, max_participants: MAX_STUDENTS + 1 }, { roomCreate: true });
@@ -279,7 +282,7 @@ const api = {
     if (c.waiting.size >= MAX_WAITING) throw new Fail(503, 'Too many people are waiting. Try again soon.');
     for (const m of [...c.waiting.values()]) if (m.id === s.id) c.waiting.delete(m.pid);
     for (const m of [...c.members.values()]) if (m.id === s.id) await removeMember(c, m, 'replaced');
-    const m = { pid: `s-${rnd(6)}`, id: s.id, name, status: 'waiting', since: now(), photo: cleanPhoto(b.photo), camera: true, ask: 0, declined: false, hand: 0, chatFrom: 0 };
+    const m = { pid: `s-${rnd(6)}`, id: s.id, name, status: 'waiting', since: now(), photo: cleanPhoto(b.photo), camera: true, ask: 0, declined: false, hand: 0, chatFrom: 0, sees: '' };
     // The host already let this ID in, and the ID is proven at the login. So a student
     // who lost the connection comes back without a second question to the host.
     const before = c.approved.get(s.id);
@@ -332,12 +335,14 @@ const api = {
     if (!c) return { status: 'none' };
     if (c.ended) return { status: 'ended', reason: c.ended };
     if (c.hostSession === s) {
-      const show = (m) => ({ pid: m.pid, id: m.id, name: m.name, since: m.since, photo: !!m.photo, camera: m.camera, declined: m.declined, hand: m.hand });
+      if (SHARE.has(b.share)) c.share = b.share;
+      const show = (m) => ({ sees: m.sees, pid: m.pid, id: m.id, name: m.name, since: m.since, photo: !!m.photo, camera: m.camera, declined: m.declined, hand: m.hand });
       return { status: 'hosting', chat: messagesAfter(c, b.chat), me: c.hostPid, waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
     }
     const m = s.me;
     if (!m) return { status: 'lost' };
-    const inside = m.status === 'allowed' && { chat: messagesAfter(c, b.chat, m.chatFrom), me: m.pid, camera: m.camera, ask: m.ask, hand: m.hand > 0, recording: c.recording };
+    if (SEES.has(b.sees)) m.sees = b.sees;
+    const inside = m.status === 'allowed' && { share: c.share, others: [...c.members.values()].some((o) => o !== m && o.sees === 'yes'), chat: messagesAfter(c, b.chat, m.chatFrom), me: m.pid, camera: m.camera, ask: m.ask, hand: m.hand > 0, recording: c.recording };
     return { status: m.status, hostPid: c.hostPid, hostName: c.hostName, title: c.title, ...inside };
   },
   async token(s) {
