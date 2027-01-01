@@ -19,7 +19,8 @@ const isHost = (params.get('role') || saved.role) === 'host';
 const APP_VERSION = params.get('app') || saved.app || '';
 // Small service of the ApnaDesk app on this PC, for the windows on the desktop.
 const CTL = Number(params.get('ctl') || saved.ctl || 0), CTL_KEY = params.get('ck') || saved.ck || '';
-const NEW_APP = (([a, b, c]) => a > 0 || b > 1 || (b === 1 && c >= 8))(APP_VERSION.split('.').map(Number));
+const appIs = (n) => (([a, b, c]) => a > 0 || b > 1 || (b === 1 && c >= n))(APP_VERSION.split('.').map(Number));
+const NEW_APP = appIs(8), CAN_SIGN = appIs(9) && !!CTL;
 // Asks the app to do something on this PC. Returns its answer as text.
 async function app(action, body) {
   const r = await fetch(`http://127.0.0.1:${CTL}/${action}/${CTL_KEY}`, { method: 'POST', body });
@@ -83,15 +84,82 @@ function step(id, state, note = '') { // state: doing | ok | bad
 }
 function formProblem(text) { $('form-msg').textContent = text; show('form-msg', !!text); }
 
-async function call(name, data = {}) {
+// ---- talking to the class server ----------------------------------------------
+// This page talks to ApnaDesk on this PC, and ApnaDesk talks to the class server. When
+// something is in the way, say which part it is, and try again before giving up.
+const sleep = (ms) => new Promise((f) => setTimeout(f, ms));
+const WHY = {
+  app: () => 'ApnaDesk on this PC stopped carrying the class. Your internet is not the problem. Keep this window open, go to ApnaDesk and open Live Class again.',
+  slow: () => 'The class server is very slow to answer. Your connection or the server is busy.',
+  offline: () => 'The ApnaDesk server does not answer. Check the internet on this PC. If websites open, the server is off: tell the host.',
+  port: () => 'Your internet works, but the class server does not answer (port 7443). This network may block it, or the class server is stopped. If others are in the class, try another network, for example a phone hotspot.',
+  stopped: () => 'Your internet works, but the class server is not running. Tell the host.',
+  clock: () => 'The date or time of this PC is wrong, so the secure connection fails. Open Windows Settings > Time & language > Date & time and turn on "Set time automatically".',
+  secure: () => 'Something on this PC or network changes the secure connection, often an antivirus with web scanning, a VPN or a proxy. Turn it off for ApnaDesk, or try another network.',
+  other: () => 'The class server gave an unexpected answer.',
+};
+const trouble4 = (kind) => Object.assign(new Error((WHY[kind] || WHY.other)()), { kind });
+async function ask(name, data = {}) {
   let r;
   try {
-    r = await fetch(`/api/${name}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-class-session': session }, body: JSON.stringify(data) });
-  } catch { throw new Error('No connection to the class server. Check your internet. If ApnaDesk was closed or updated, open Live Class again.'); }
+    r = await fetch(`/api/${name}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-class-session': session }, body: JSON.stringify(data), signal: AbortSignal.timeout(20000) });
+  } catch (e) { throw trouble4(e?.name === 'TimeoutError' ? 'slow' : 'app'); }
   const o = await r.json().catch(() => ({}));
-  if (!r.ok) { const e = new Error(o.error || 'Something went wrong.'); e.status = r.status; throw e; }
-  return o;
+  if (r.ok) return o;
+  if (r.headers.has('x-apnadesk-bridge')) throw trouble4(o.reason);
+  throw Object.assign(new Error(o.error || 'Something went wrong.'), { status: r.status, reason: o.reason });
 }
+// These may run twice without harm. Others are repeated only if they never left this PC.
+const ONCE = new Set(['chat', 'login', 'report']);
+// Asked in the background, where the next round is the next try.
+const QUIET = new Set(['state', 'report', 'host/photo', 'host/recording']);
+const canRepeat = (name, e) => !!e.kind && (!ONCE.has(name) || !['app', 'slow'].includes(e.kind));
+async function call(name, data = {}) {
+  const tries = QUIET.has(name) ? 1 : 5;
+  for (let n = 1, signed = false; ; n++) {
+    try {
+      const o = await ask(name, data);
+      if (n > 1) step('server', 'ok');
+      return o;
+    } catch (e) {
+      if (e.reason === 'session' && CAN_SIGN && !signed && name !== 'login' && name !== 'report') { signed = true; n--; await signIn(); continue; }
+      if (n >= tries || !canRepeat(name, e)) { if (e.kind && tries > 1) step('server', 'bad'); throw e; }
+      console.warn(name, e.message);
+      step('server', 'doing', `${e.message} Trying again (${n + 1} of ${tries})…`);
+      await sleep(Math.min(1000 * 2 ** (n - 1), 5000));
+    }
+  }
+}
+// The app gave this window one ticket. Later tickets come from the app's local service.
+let ticket = Object.fromEntries(['id', 'pk', 'sig', 'nonce'].map((k) => [k, params.get(k)]));
+let signing = null;
+function signIn() {
+  signing ||= (async () => {
+    let t = ticket;
+    if (!t?.nonce) {
+      if (!CAN_SIGN) throw Object.assign(new Error('This window has expired. Close it and open Live Class again from ApnaDesk.'), { status: 401 });
+      let r;
+      try { r = await fetch('/api/challenge', { signal: AbortSignal.timeout(20000) }); } catch { throw trouble4('app'); }
+      const o = await r.json().catch(() => ({}));
+      if (!r.ok) throw r.headers.has('x-apnadesk-bridge') ? trouble4(o.reason) : Object.assign(new Error(o.error || 'The class server is busy.'), { status: r.status });
+      const [id, pk, sig] = (await app('sign', o.nonce).catch(() => { throw trouble4('app'); })).split(',');
+      t = { id, pk, sig, nonce: o.nonce };
+    }
+    let o;
+    try { o = await ask('login', t); } catch (e) { if (!e.kind || (CAN_SIGN && ['app', 'slow'].includes(e.kind))) ticket = null; throw e; } // used up, or maybe
+    ticket = null;
+    session = o.session; me = o.id.replace(/(\d)(?=(\d{3})+$)/g, '$1 ');
+    remember();
+  })().finally(() => { signing = null; });
+  return signing;
+}
+function remember() {
+  try { sessionStorage.setItem('class', JSON.stringify({ session, me, role: isHost ? 'host' : 'student', app: APP_VERSION, ctl: CTL, ck: CTL_KEY })); } catch { /* not important */ }
+}
+// Nothing else talks to the server while a student waits for the lesson to begin. Without
+// this, ApnaDesk 0.1.8 and older ends its helper after two minutes of silence.
+setInterval(() => { if (session && !timer) call('state').then(() => { if (steps.get('server')?.state === 'bad') { step('server', 'ok'); formProblem(''); } }, (e) => { if (e.kind) step('server', 'bad', e.message); }); }, 15000);
+
 const act = (fn) => async (ev) => {
   ev?.preventDefault?.();
   const b = ev?.submitter || ev?.currentTarget;
@@ -265,6 +333,7 @@ $('test-speaker').addEventListener('click', () => chime(pick('audiooutput') === 
 // ---- lobby ----------------------------------------------------------------
 function lobby(part) {
   for (const id of ['host-form', 'join-form', 'waiting', 'over']) show(id, id === part);
+  if (part !== homeForm()) formProblem('');
   show('lobby', true); show('room', false);
 }
 const formOf = () => $(isHost ? 'host-form' : 'join-form').elements;
@@ -272,7 +341,7 @@ const homeForm = () => (isHost ? 'host-form' : 'join-form');
 async function finish(text) {
   clearInterval(timer); timer = 0;
   await stopRecording();
-  clearDesktop(false);
+  await stopShare().catch(() => {});
   if (NEW_APP) windows('show');
   lastChat = 0; hands.clear(); photos.clear(); $('messages').replaceChildren(); $('chat-text').value = '';
   mine = { camera: true, ask: null, wanted: false, stopped: false, hand: false };
@@ -295,7 +364,7 @@ const submit = (id, word, fn) => $(id).addEventListener('submit', async (ev) => 
   try { await fn($(id).elements); }
   catch (e) {
     for (const [k, v] of steps) if (v.state !== 'ok') step(k, 'bad'); // the reason is shown once, below the button
-    formProblem(`${e.message} Then press "${text}" again.`);
+    formProblem(`${e.message} Press "${text}" to try again.`);
     failed(id, e);
     if (e.status === 401) $('form-msg').textContent = e.message;
   } finally { b.disabled = false; b.textContent = text; }
@@ -303,7 +372,13 @@ const submit = (id, word, fn) => $(id).addEventListener('submit', async (ev) => 
 async function beginClass(r) {
   $('title').textContent = r.title;
   step('media', 'doing');
-  await enter(r);
+  for (let n = 1; ; n++) {
+    try { await enter(r); break; } catch (e) {
+      if (!e.media || n === 3) throw e.media ? new Error('The class was found, but sound and screen could not connect in three tries. Try another network, for example a phone hotspot.') : e;
+      step('media', 'doing', `Trying again in another way (${n + 1} of 3)…`);
+      r = { ...r, ...await call('token') };
+    }
+  }
   poll();
 }
 submit('host-form', 'Starting…', async (f) => {
@@ -324,6 +399,21 @@ submit('join-form', 'Asking…', async (f) => {
 });
 $('cancel-wait').addEventListener('click', act(async () => { clearInterval(timer); timer = 0; await call('student/leave'); lobby(homeForm()); }));
 
+// The connection was away so long that the server gave up the place. The host already let
+// this student in, so the server opens the door again without a new question.
+let rejoining = false;
+async function comeBack() {
+  rejoining = true;
+  const r = room; room = null;
+  await r?.disconnect().catch(() => {});
+  $('audio').replaceChildren(); $('people').replaceChildren(); $('screen').srcObject = null;
+  mine = { ...mine, camera: true, ask: null, stopped: false };
+  $('wait-text').textContent = 'The connection was lost for a while. Joining again…';
+  lobby('waiting');
+  const f = $('join-form').elements;
+  await call('student/join', { host: f.host.value, name: f.name.value, photo: photo() });
+}
+
 function poll() {
   clearInterval(timer);
   let misses = 0;
@@ -332,19 +422,23 @@ function poll() {
     busy = true;
     const at = changes;
     try {
-      const s = await call('state', { chat: lastChat }); misses = 0;
+      const s = await call('state', { chat: lastChat }); if (misses) { misses = 0; step('server', 'ok'); }
       if (!timer || at !== changes) return; // answer from before the last Allow or Reject
       if (s.status === 'hosting') renderHost(s);
-      else if (s.status === 'allowed') { drawChat(s); await obey(s); if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); } }
+      else if (s.status === 'allowed') { drawChat(s); await obey(s); if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); rejoining = false; } }
       else if (s.status === 'ended') await finish(s.reason);
       else if (s.status === 'rejected') await finish('The host did not let you in.');
       else if (s.status === 'removed') await finish('The host removed you from the class.');
       else if (s.status === 'replaced') await finish('You joined this class from another window.');
+      else if (!isHost && (s.status === 'lost' || s.status === 'none')) await comeBack();
+      else if (s.status === 'none') await finish('The class server was restarted or this PC was away too long. Please start the class again.');
       else if (s.status !== 'waiting') await finish('You left the class.');
+      else rejoining = false;
     } catch (e) {
       if (e.status === 401 || e.status === 410) await finish(e.message);
-      else if (e.media) { step('media', 'bad'); $('wait-text').textContent = `${e.message} Trying again…`; }
-      else if (++misses % 5 === 0) toast(e.message);
+      else if (rejoining && e.status) { rejoining = false; await finish(e.message); }
+      else if (e.media) { step('media', 'bad'); $('wait-text').textContent = `${e.message} Trying again in another way…`; }
+      else if (++misses >= 3) { if (misses % 5 === 3) toast(`${e.message} Trying again…`, 12000); step('server', 'bad', room ? '' : e.message); }
     } finally { busy = false; }
   };
   timer = setInterval(tick, 2000); pollNow = tick; tick();
@@ -353,6 +447,7 @@ function poll() {
 // ---- room -----------------------------------------------------------------
 // `media.username` opens the relay on the class server's own port. The browser uses
 // it only when LiveKit's faster ports are blocked on the way.
+let mediaFails = 0;
 async function enter({ token, media }) {
   stopPreview();
   const r = new LK.Room({
@@ -372,20 +467,22 @@ async function enter({ token, media }) {
     .on(RoomEvent.LocalTrackPublished, (pub) => { if (pub.source === Track.Source.ScreenShare) clearDesktop(true); limitMyCamera(); controls(); render(); })
     .on(RoomEvent.LocalTrackUnpublished, (pub) => { if (pub.source === Track.Source.ScreenShare) clearDesktop(false); controls(); render(); })
     .on(RoomEvent.ActiveSpeakersChanged, render)
-    .on(RoomEvent.Reconnecting, () => toast('Connection is weak. Reconnecting…', 15000))
+    .on(RoomEvent.Reconnecting, () => toast('The sound and screen stopped for a moment. Reconnecting…', 15000))
     .on(RoomEvent.Reconnected, () => toast('Connected again'))
     .on(RoomEvent.AudioPlaybackStatusChanged, () => { if (!r.canPlaybackAudio) toast('Click anywhere to turn on the sound.'); })
-        .on(RoomEvent.Disconnected, () => { if (room === r && !closing) rejoin(); });
+    .on(RoomEvent.Disconnected, () => { if (room === r && !closing) rejoin(); });
   const slow = setTimeout(() => step('media', 'doing', 'This is taking longer than usual…'), 6000);
   try {
     await r.connect(location.origin.replace('http', 'ws'), token, { autoSubscribe: false, peerConnectionTimeout: 20000,
-      rtcConfig: { iceServers: [{ urls: `turn:127.0.0.1:${location.port}?transport=tcp`, ...media }], ...(window.forceRelay && { iceTransportPolicy: 'relay' }) } });
+      rtcConfig: { iceServers: [{ urls: `turn:127.0.0.1:${location.port}?transport=tcp`, ...media }], ...((window.forceRelay || mediaFails % 2 === 1) && { iceTransportPolicy: 'relay' }) } });
+    mediaFails = 0;
   } catch (e) {
+    mediaFails++; // every second try goes only through the class server's own port
     failed('media', e);
     step('media', 'bad');
     r.disconnect().catch(() => {});
     if (!room) startMicPreview();
-    throw Object.assign(new Error('The class was found, but sound and screen could not connect. Check your internet or try another network.'), { media: true });
+    throw Object.assign(new Error('The class was found, but sound and screen are not connected yet.'), { media: true });
   } finally { clearTimeout(slow); }
   step('media', 'ok');
   room = r;
@@ -397,6 +494,8 @@ async function enter({ token, media }) {
   render(); controls();
   await r.startAudio().catch(() => {});
   await turnOn('Microphone', true);
+  // After a lost connection the host does not have to share again.
+  if (isHost && original?.getVideoTracks()[0]?.readyState === 'live') await publishScreen().catch((e) => { failed('share', e); return stopShare(); });
   if (!isHost && $('use-cam').checked && mine.camera) { mine.wanted = true; await turnOn('Camera', true); }
 }
 async function rejoin() {
@@ -505,17 +604,29 @@ let recorder = null;
 async function startRecording() {
   if (!CTL || !NEW_APP) throw new Error('Recording needs ApnaDesk 0.1.8 or newer on this PC.');
   if (!window.MediaStreamTrackGenerator || !window.MediaStreamTrackProcessor) throw new Error('This browser cannot record the class. Update Microsoft Edge.');
-  const W = 1280, H = 720, canvas = new OffscreenCanvas(W, H), g = canvas.getContext('2d', { alpha: false });
+  // The size stays the same for the whole file: the shared monitor, or this PC's main one.
+  const shared = original?.getVideoTracks()[0]?.getSettings();
+  let [W, H] = shared?.displaySurface === 'monitor' ? [shared.width, shared.height] : [screen.width * devicePixelRatio, screen.height * devicePixelRatio];
+  const fit = Math.min(1, 2560 / Math.max(W, H));
+  [W, H] = [W, H].map((n) => Math.max(2, Math.round((n * fit) / 2) * 2));
+  const canvas = new OffscreenCanvas(W, H), g = canvas.getContext('2d', { alpha: false });
+  g.imageSmoothingQuality = 'high';
   const picture = new MediaStreamTrackGenerator({ kind: 'video' }), out = picture.writable.getWriter();
-  const sound = new AudioContext(), mix = sound.createMediaStreamDestination();
+  const sound = new AudioContext({ sampleRate: 48000 }), mix = sound.createMediaStreamDestination();
   const begin = performance.now();
-  let last = 0, source = null, reader = null, mic = null, micNode = null, queue = Promise.resolve(), ended = false;
-  const put = () => { last = performance.now(); const f = new VideoFrame(canvas, { timestamp: Math.round((last - begin) * 1000) }); out.write(f).catch(() => f.close()); };
+  let last = 0, still = null, source = null, reader = null, mic = null, micNode = null, queue = Promise.resolve(), ended = false;
+  const put = (frame) => { // keeps the frame, to repeat it while nothing moves
+    if (frame !== still) { still?.close(); still = frame; }
+    last = performance.now();
+    const f = new VideoFrame(still, { timestamp: Math.round((last - begin) * 1000) });
+    out.write(f).catch(() => f.close());
+  };
+  const drawn = () => new VideoFrame(canvas, { timestamp: 0 });
   const card = () => {
     g.fillStyle = '#0d151c'; g.fillRect(0, 0, W, H);
-    g.fillStyle = '#dbe4ea'; g.textAlign = 'center'; g.font = '600 40px "Segoe UI",sans-serif'; g.fillText($('title').textContent, W / 2, H / 2 - 10, W - 120);
-    g.font = '24px "Segoe UI",sans-serif'; g.fillText('The screen is not shared right now', W / 2, H / 2 + 36);
-    put();
+    g.fillStyle = '#dbe4ea'; g.textAlign = 'center'; g.font = `600 ${H / 18}px "Segoe UI",sans-serif`; g.fillText($('title').textContent, W / 2, H / 2, W * 0.9);
+    g.font = `${H / 30}px "Segoe UI",sans-serif`; g.fillText('The screen is not shared right now', W / 2, H / 2 + H / 16);
+    put(drawn());
   };
   async function follow(track) { // frames arrive here also while the window is minimised
     const copy = track.clone(), from = new MediaStreamTrackProcessor({ track: copy, maxBufferSize: 2 }).readable.getReader();
@@ -524,28 +635,27 @@ async function startRecording() {
       for (;;) {
         const { done, value: f } = await from.read();
         if (done) break;
-        if (reader === from && performance.now() - last >= 60) {
-          const k = Math.min(W / f.displayWidth, H / f.displayHeight), w = f.displayWidth * k, h = f.displayHeight * k;
-          g.fillStyle = '#000'; g.fillRect(0, 0, W, H); g.drawImage(f, (W - w) / 2, (H - h) / 2, w, h);
-          put();
-        }
-        f.close();
+        if (reader !== from || performance.now() - last < 28) { f.close(); continue; }
+        if (f.displayWidth === W && f.displayHeight === H) { put(f); continue; } // untouched, the usual case
+        const k = Math.min(1, W / f.displayWidth, H / f.displayHeight), w = Math.round(f.displayWidth * k), h = Math.round(f.displayHeight * k);
+        g.fillStyle = '#000'; g.fillRect(0, 0, W, H); g.drawImage(f, Math.floor((W - w) / 2), Math.floor((H - h) / 2), w, h);
+        f.close(); put(drawn());
       }
     } catch (e) { console.warn(e); } finally { copy.stop(); }
   }
   const check = () => {
     const lp = room?.localParticipant;
-    const s = lp?.getTrackPublication(Track.Source.ScreenShare)?.track?.mediaStreamTrack;
+    const s = original?.getVideoTracks()[0];
     const screen = s?.readyState === 'live' ? s : null;
     if (screen !== source) { source = screen; reader?.cancel().catch(() => {}); reader = null; if (screen) follow(screen); else card(); }
     const m = lp?.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack || null; // another one after a device change
     if (m !== mic) { micNode?.disconnect(); mic = m; micNode = m && sound.createMediaStreamSource(new MediaStream([m])); micNode?.connect(mix); }
-    if (performance.now() - last > 900) put(); // a still screen sends no frames
+    if (still && performance.now() - last > 900) put(still); // a still screen sends no frames
   };
   await app('rec-start');
   const rec = new MediaRecorder(new MediaStream([picture, mix.stream.getAudioTracks()[0]]),
-    { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 1500000, audioBitsPerSecond: 64000, videoKeyFrameIntervalDuration: 5000 });
-  const clean = () => { ended = true; clearInterval(beat); reader?.cancel().catch(() => {}); reader = null; out.close().catch(() => {}); picture.stop(); sound.close(); };
+    { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: Math.min(20e6, Math.max(8e6, W * H * 6)), audioBitsPerSecond: 128000, videoKeyFrameIntervalDuration: 5000 });
+  const clean = () => { ended = true; clearInterval(beat); reader?.cancel().catch(() => {}); reader = null; out.close().catch(() => {}); picture.stop(); still?.close(); still = null; sound.close(); };
   rec.ondataavailable = ({ data }) => {
     if (data.size) queue = queue.then(() => app('rec-data', data.slice())).catch((e) => { // a Blob without a type needs no extra question from the browser
       if (ended) return;
@@ -570,16 +680,44 @@ async function stopRecording() {
   if (!r) return;
   recorder = null; controls();
   call('host/recording', { on: false }).catch(() => {});
+  toast('Saving the recording…', 120000);
   try { const name = await r.stop(); if (name) toast(`Recording saved in Videos\\ApnaDesk: ${name}`, 15000); }
   catch (e) { failed('recording', e); toast(`The recording could not be finished: ${e.message}`, 15000); }
 }
+// The screen is captured once in full quality. Students get a small copy, which saves data
+// for everyone; the recording on this PC uses the original.
+let original = null; // MediaStream
+async function shareScreen() {
+  original = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 } }, audio: true, selfBrowserSurface: 'exclude' });
+  const picture = original.getVideoTracks()[0];
+  picture.contentHint = 'detail';
+  picture.addEventListener('ended', () => stopShare().catch((e) => failed('share', e))); // the browser's own "Stop sharing"
+  await publishScreen();
+}
+async function publishScreen() {
+  const [picture] = original.getVideoTracks(), [sound] = original.getAudioTracks(), lp = room.localParticipant;
+  const copy = picture.clone();
+  await copy.applyConstraints({ width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 15 } });
+  copy.contentHint = 'detail';
+  await lp.publishTrack(copy, { source: Track.Source.ScreenShare, simulcast: false, screenShareEncoding: { maxBitrate: 1200000, maxFramerate: 15 }, videoEncoding: { maxBitrate: 1200000, maxFramerate: 15 } });
+  if (sound?.readyState === 'live') await lp.publishTrack(sound.clone(), { source: Track.Source.ScreenShareAudio });
+}
+async function stopShare() {
+  const s = original; original = null;
+  stopStream(s);
+  const lp = room?.localParticipant;
+  for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
+    const t = lp?.getTrackPublication(source)?.track;
+    if (t) await lp.unpublishTrack(t, true);
+  }
+  clearDesktop(false); controls(); render();
+}
 $('share').addEventListener('click', act(async () => {
-  const on = !room.localParticipant.isScreenShareEnabled;
-  try {
-    await room.localParticipant.setScreenShareEnabled(on,
-      { audio: true, contentHint: 'detail', resolution: { width: 1280, height: 720, frameRate: 15 }, selfBrowserSurface: 'exclude', surfaceSwitching: 'include' },
-      { simulcast: false, screenShareEncoding: { maxBitrate: 1200000, maxFramerate: 15 } });
-  } catch (e) { if (e.name !== 'NotAllowedError') toast('The screen could not be shared. Try again.'); }
+  try { await (room.localParticipant.isScreenShareEnabled ? stopShare() : shareScreen()); }
+  catch (e) {
+    await stopShare().catch(() => {});
+    if (e.name !== 'NotAllowedError') { failed('share', e); toast('The screen could not be shared. Try again.'); }
+  }
   controls(); render();
 }));
 $('dev').addEventListener('click', () => $('dev-dialog').showModal());
@@ -695,6 +833,32 @@ async function checkService() {
   step('service', 'doing');
   try { await call('check'); step('service', 'ok'); } catch (e) { step('service', 'bad', e.message); throw e; }
 }
+// Keeps trying until the class server is there. The list shows what it is doing.
+async function connectServer() {
+  session = params.get('session') || (ticket.nonce ? '' : saved.session) || '';
+  me = params.get('me') || saved.me || '';
+  for (let n = 1; ; n++) {
+    try {
+      step('server', 'doing', n > 1 ? `Trying again (${n})…` : '');
+      if (!session) await signIn(); // else the page was reloaded, or moved to ask for the microphone again
+      const now = await call('state');
+      step('server', 'ok'); step('signed', 'ok');
+      remember();
+      $('myid').textContent = `Your ApnaDesk ID: ${me}`;
+      if (n > 1) lobby(homeForm());
+      return now;
+    } catch (e) {
+      if (e.kind) step('server', 'bad'); else { step('server', 'ok'); step('signed', 'bad'); }
+      const again = e.kind || e.status >= 500 || e.status === 429 || (e.reason === 'unregistered' && CAN_SIGN);
+      $('over-text').textContent = e.message;
+      $('over-note').textContent = again ? 'This window tries again by itself. You do not have to close it.' : '';
+      $('again').hidden = true; $('myid').textContent = '';
+      lobby('over');
+      if (!again) return new Promise(() => {}); // nothing more can be done in this window
+      await sleep(Math.min(2000 * n, 10000));
+    } finally { if (steps.get('signed')?.state === 'ok') { $('over-note').textContent = ''; $('again').hidden = false; } }
+  }
+}
 async function start() {
   const app = $('versions').textContent;
   if (APP_VERSION) $('versions').textContent = `ApnaDesk v${APP_VERSION} · ${app}`;
@@ -703,27 +867,7 @@ async function start() {
   document.querySelectorAll('input[name=name]').forEach((i) => { i.value = params.get('name') || store.get('name'); });
   $('join-form').elements.host.value = params.get('host') || store.get('host');
   $('host-form').elements.title.value = params.get('title') || '';
-  let now = { status: 'none' };
-  try {
-    session = params.get('session') || (params.get('nonce') ? '' : saved.session) || '';
-    step('server', 'doing');
-    if (session) { // the page was reloaded, or moved to ask for the microphone again
-      me = params.get('me') || saved.me || '';
-      now = await call('state');
-    } else {
-      const t = Object.fromEntries(['id', 'pk', 'sig', 'nonce'].map((k) => [k, params.get(k)]));
-      if (!t.nonce) throw new Error('Open Live Class from the ApnaDesk app.');
-      const r = await call('login', t);
-      session = r.session; me = r.id.replace(/(\d)(?=(\d{3})+$)/g, '$1 ');
-    }
-    step('server', 'ok'); step('signed', 'ok');
-    try { sessionStorage.setItem('class', JSON.stringify({ session, me, role: isHost ? 'host' : 'student', app: APP_VERSION, ctl: CTL, ck: CTL_KEY })); } catch { /* not important */ }
-    $('myid').textContent = `Your ApnaDesk ID: ${me}`;
-  } catch (e) {
-    if (e.status) { step('server', 'ok'); step('signed', 'bad'); } else step('server', 'bad');
-    $('over-text').textContent = e.message; lobby('over'); $('again').hidden = true; $('myid').textContent = '';
-    return;
-  }
+  const now = await connectServer();
   checkService().catch(() => {}); // the reason is shown in the list
   if (now.status === 'hosting' || now.status === 'allowed') {
     try { const t = await call('token'); hostPid = t.hostPid || ''; await beginClass(t); if (params.get('want') === 'camera' && !isHost) { mine.wanted = true; await turnOn('Camera', true); } return; }
