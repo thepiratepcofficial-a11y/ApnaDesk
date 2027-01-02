@@ -17,7 +17,7 @@ import { createRelay, parsePorts, splitter } from './relay.mjs';
 
 const env = process.env;
 const need = (k) => { if (!env[k]) { console.error(`Missing ${k}`); process.exit(1); } return env[k]; };
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const LK_KEY = need('LIVEKIT_API_KEY');
 const LK_SECRET = need('LIVEKIT_API_SECRET');
 const LK_URL = new URL(env.LIVEKIT_URL || 'http://127.0.0.1:7880');
@@ -337,12 +337,12 @@ const api = {
     if (c.hostSession === s) {
       if (SHARE.has(b.share)) c.share = b.share;
       const show = (m) => ({ sees: m.sees, pid: m.pid, id: m.id, name: m.name, since: m.since, photo: !!m.photo, camera: m.camera, declined: m.declined, hand: m.hand });
-      return { status: 'hosting', chat: messagesAfter(c, b.chat), me: c.hostPid, waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
+      return { status: 'hosting', clock: now() - c.started, chat: messagesAfter(c, b.chat), me: c.hostPid, waiting: [...c.waiting.values()].map(show), members: [...c.members.values()].map(show) };
     }
     const m = s.me;
     if (!m) return { status: 'lost' };
     if (SEES.has(b.sees)) m.sees = b.sees;
-    const inside = m.status === 'allowed' && { share: c.share, others: [...c.members.values()].some((o) => o !== m && o.sees === 'yes'), chat: messagesAfter(c, b.chat, m.chatFrom), me: m.pid, camera: m.camera, ask: m.ask, hand: m.hand > 0, recording: c.recording };
+    const inside = m.status === 'allowed' && { clock: now() - c.started, share: c.share, others: [...c.members.values()].some((o) => o !== m && o.sees === 'yes'), chat: messagesAfter(c, b.chat, m.chatFrom), me: m.pid, camera: m.camera, ask: m.ask, hand: m.hand > 0, recording: c.recording };
     return { status: m.status, hostPid: c.hostPid, hostName: c.hostName, title: c.title, ...inside };
   },
   async token(s) {
