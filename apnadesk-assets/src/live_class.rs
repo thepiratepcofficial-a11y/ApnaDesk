@@ -292,7 +292,7 @@ fn control_action(head: &str, key: &str) -> Option<&'static str> {
         return None;
     }
     [
-        "hide", "show", "hide-app", "show-class", "flash", "rec-start", "rec-data", "rec-stop",
+        "hide", "show", "hide-app", "hide-class", "show-class", "flash", "rec-start", "rec-data", "rec-stop",
         "sign",
     ]
     .into_iter()

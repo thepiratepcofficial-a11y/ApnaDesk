@@ -27,6 +27,8 @@ pub fn act(action: &str) {
             hide(true);
             hide_browser_bar();
         }
+        // The host clicked another program while sharing.
+        "hide-class" => hide_class(),
         "show" => show(false),
         // A session or a class begins: only the other ApnaDesk windows.
         "hide-app" => hide(false),
@@ -294,6 +296,18 @@ fn hide(class_too: bool) {
         }
     }
     log::info!("{} ApnaDesk window(s) minimised", hidden.len());
+}
+
+fn hide_class() {
+    let mut hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    for (w, class) in ours() {
+        if class && unsafe { IsIconic(w) } == 0 {
+            unsafe { minimise(w) };
+            if !hidden.contains(&(w as usize)) {
+                hidden.push(w as usize);
+            }
+        }
+    }
 }
 
 fn show(class_only: bool) {
