@@ -15,13 +15,13 @@
   <div class="lobby-grid">
     <section class="devices" aria-labelledby="dev-h">
       <h2 id="dev-h">Your devices</h2>
-      <div id="student-look" hidden>
-        <div class="photo-row"><img id="photo" alt="" hidden><div>
+      <div id="student-look">
+        <div class="photo-row" id="photo-row" hidden><img id="photo" alt="" hidden><div>
           <label>Profile photo <input type="file" id="photo-file" accept="image/*"></label>
           <button type="button" id="photo-remove" class="plain" hidden>Remove photo</button></div></div>
         <video id="preview" autoplay playsinline muted hidden></video>
-        <label class="check"><input type="checkbox" id="use-cam"> Use my camera</label>
-        <p class="hint">Only the host sees your photo and camera.</p>
+        <label class="check"><input type="checkbox" id="use-cam"> <span id="use-cam-text">Use my camera</span></label>
+        <p class="hint" id="cam-hint">Only the host sees your photo and camera.</p>
       </div>
       <label>Microphone <select data-kind="audioinput"></select></label>
       <div class="meter" aria-hidden="true"><i id="level"></i></div>
@@ -65,10 +65,10 @@
     <video id="screen" autoplay playsinline hidden></video>
     <p id="stage-text"></p>
     <p id="stage-note" role="status" hidden></p>
+    <div class="trouble for-student" role="alert" hidden></div>
   </section>
-  <aside aria-label="People and chat">
+  <aside aria-label="Side panel">
    <div class="people">
-    <p id="rec-note" class="hint" hidden>The host is recording the shared screen and their own voice. You are not recorded.</p>
     <div class="trouble" role="alert" hidden></div>
     <p id="share-note" class="hint" role="status" hidden></p>
     <section id="requests" hidden>
@@ -77,6 +77,13 @@
     </section>
     <div class="side-head"><h2 id="people-h">Students</h2><button type="button" id="mute-all" class="plain" hidden>Mute all</button></div>
     <ul id="people"></ul>
+    <section id="tests" aria-labelledby="tests-h">
+      <h2 id="tests-h">Test your devices</h2>
+      <div class="row"><button type="button" id="t-cam" class="plain" aria-pressed="false">Camera</button><button type="button" id="t-mic" class="plain" aria-pressed="false">Microphone</button><button type="button" id="t-speaker" class="plain">Speaker</button></div>
+      <video id="t-video" autoplay playsinline muted hidden></video>
+      <div class="meter" id="t-meter" aria-hidden="true" hidden><i id="t-level"></i></div>
+      <p id="t-text" class="hint" role="status" hidden></p>
+    </section>
    </div>
    <section class="chat" aria-labelledby="chat-h">
     <h2 id="chat-h">Class chat</h2>
@@ -85,11 +92,13 @@
    </section>
   </aside>
   <footer>
-    <div class="info"><strong id="title"></strong> <span id="room-info"></span> <span id="room-version"></span></div>
+    <div class="info"><strong id="title"></strong> <span id="room-info"></span> <span id="room-version"></span><small id="rec-note" hidden>The host is recording the shared screen and their own voice. You are not recorded.</small></div>
+    <div class="times"><span id="class-time"></span><span id="rec-time" hidden></span></div>
     <div class="controls">
       <button type="button" id="mic" aria-pressed="true">Mute mic</button>
       <button type="button" id="cam" aria-pressed="false">Camera on</button>
       <button type="button" id="hand" aria-pressed="false" hidden>Raise hand</button>
+      <button type="button" id="chat-toggle" aria-expanded="true" hidden>Hide chat</button>
       <button type="button" id="share" hidden>Share screen</button>
       <button type="button" id="record" aria-pressed="false" hidden>Record</button>
       <button type="button" id="full">Full screen</button>
@@ -100,8 +109,8 @@
   <dialog id="dev-dialog"><form method="dialog"><h2>Devices</h2>
     <label>Microphone <select data-kind="audioinput"></select></label>
     <label>Speaker <select data-kind="audiooutput"></select></label>
-    <label id="dev-cam">Camera <select data-kind="videoinput"></select></label>
-    <button>Done</button></form></dialog>
+    <label>Camera <select data-kind="videoinput"></select></label>
+    <button id="dev-done">Done</button></form></dialog>
   <dialog id="cam-dialog"><h2>The host asks for your camera</h2>
     <p>Only the host will see you. You can turn it off again at any time.</p>
     <div class="row"><button type="button" id="cam-yes">Turn on camera</button><button type="button" id="cam-no" class="plain">Not now</button></div></dialog>

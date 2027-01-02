@@ -60,3 +60,11 @@ dialog { color:var(--ink); border:1px solid var(--line); border-radius:12px; wid
 @media (max-width:700px) { .lobby-grid { grid-template-columns:1fr; } .room { grid-template:minmax(0,1fr) 46vh auto / 1fr; } aside { margin-top:12px; } }
 .stage #stage-note { align-self:end; margin:0 0 20px; padding:10px 16px; max-width:60ch; background:rgba(13,21,28,.88); color:#fff; border-radius:8px; }
 .hint.alert { color:var(--red); font-size:15px; font-weight:600; }
+.student .people { display:none; } .student aside { grid-template-rows:minmax(0,1fr); } .student .chat { border-top:0; }
+.for-student { display:none; } .student .for-student { display:block; align-self:start; justify-self:stretch; margin:12px; padding:2px 16px; background:#fff; color:var(--ink); border-radius:8px; text-align:left; } .student .for-student p { padding:0; max-width:none; text-align:left; }
+.room.wide { grid-template-columns:minmax(0,1fr); padding:0; } .room.wide aside { display:none; } .room.wide .stage { border-radius:0; } .room.wide footer { padding:8px 12px; }
+.info small { display:block; color:#b4c2dc; font-size:13px; }
+.times { display:flex; gap:18px; font-weight:600; font-variant-numeric:tabular-nums; } #rec-time::before { content:""; display:inline-block; width:10px; height:10px; margin-right:7px; border-radius:50%; background:#ff6b6b; }
+.controls button.news:not(.end) { background:#fdf0d8; border-color:#fdf0d8; color:#573600; }
+#tests { border-top:1px solid var(--line); padding-top:14px; margin-bottom:6px; } #people:empty + #tests { border-top:0; padding-top:0; } #people li:last-child { border-bottom:0; } #tests .row { margin:0 0 10px; } #tests video { width:100%; aspect-ratio:16/9; object-fit:contain; background:#0b1324; border-radius:6px; } #tests .meter { margin:4px 0 10px; } #tests .hint { margin:6px 0 0; overflow-wrap:anywhere; }
+dialog #tests button { padding:6px 12px; font-size:14px; } dialog #tests { margin-bottom:16px; }

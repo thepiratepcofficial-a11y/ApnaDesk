@@ -20,6 +20,7 @@ const APP_VERSION = params.get('app') || saved.app || '';
 // Small service of the ApnaDesk app on this PC, for the windows on the desktop.
 const CTL = Number(params.get('ctl') || saved.ctl || 0), CTL_KEY = params.get('ck') || saved.ck || '';
 const appIs = (n) => (([a, b, c]) => a > 0 || b > 1 || (b === 1 && c >= n))(APP_VERSION.split('.').map(Number));
+const HIDES_CLASS = (([a, b, c]) => a > 0 || b > 3 || (b === 3 && c >= 1))(APP_VERSION.split('.').map(Number));
 const NEW_APP = appIs(8), CAN_SIGN = appIs(9) && !!CTL;
 // Asks the app to do something on this PC. Returns its answer as text.
 async function app(action, body) {
@@ -167,10 +168,10 @@ const act = (fn) => async (ev) => {
   try { await fn(ev); } catch (e) { toast(e.message); } finally { if (b) b.disabled = false; }
 };
 function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
-function chime(sink) {
+function chime(sink, notes = [660, 880]) {
   try {
     const a = new AudioContext(sink ? { sinkId: sink } : {});
-    [660, 880].forEach((f, i) => {
+    notes.forEach((f, i) => {
       const o = a.createOscillator(), g = a.createGain(), t = a.currentTime + i * 0.18;
       o.frequency.value = f; g.gain.setValueAtTime(0.2, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
       o.connect(g).connect(a.destination); o.start(t); o.stop(t + 0.3);
@@ -257,12 +258,14 @@ async function askAgain(what) {
 const has = (kind, id) => list.some((d) => d.kind === kind && d.deviceId === id);
 const pick = (kind) => (has(kind, chosen[kind]) ? chosen[kind] : 'default');
 async function refreshDevices() {
-  list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.deviceId);
+  const all = await navigator.mediaDevices.enumerateDevices();
+  list = all.filter((d) => d.deviceId);
   for (const s of document.querySelectorAll('select[data-kind]')) {
     const kind = s.dataset.kind;
     const items = list.filter((d) => d.kind === kind);
     s.replaceChildren(...items.map((d, i) => new Option(d.label || `${KINDS[kind]} ${i + 1}`, d.deviceId)));
-    if (!items.length) s.append(new Option(`No ${KINDS[kind]} found`, ''));
+    // Until the person allows a device once, the browser tells only that there is one.
+    if (!items.length) s.append(new Option(all.some((d) => d.kind === kind) ? `${KINDS[kind][0].toUpperCase()}${KINDS[kind].slice(1)} found. Its name appears after the test` : `No ${KINDS[kind]} found`, ''));
     s.disabled = !items.length;
     s.value = has(kind, pick(kind)) ? pick(kind) : items[0]?.deviceId || '';
   }
@@ -271,19 +274,24 @@ const want = (kind) => { const id = pick(kind); return id === 'default' && !has(
 const stopStream = (s) => s?.getTracks().forEach((t) => t.stop());
 
 async function startMicPreview() {
-  meterStop?.(); stopStream(micStream); micStream = null;
+  meterStop?.(); meterStop = null; stopStream(micStream); micStream = null;
   try {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: want('audioinput') });
   } catch (e) { await problem(e, 'microphone'); return; }
   fine('microphone');
+  meterStop = meter(micStream, $('level'));
+}
+// Moves a bar with the voice. Returns what ends it.
+function meter(stream, bar, heard = () => {}) {
   const ctx = new AudioContext(), an = ctx.createAnalyser(), buf = new Uint8Array(an.fftSize = 512);
-  ctx.createMediaStreamSource(micStream).connect(an);
+  ctx.createMediaStreamSource(stream).connect(an);
   const t = setInterval(() => {
     an.getByteTimeDomainData(buf);
     const peak = buf.reduce((m, v) => Math.max(m, Math.abs(v - 128)), 0) / 128;
-    $('level').style.transform = `scaleX(${Math.min(1, peak * 1.8)})`;
+    bar.style.transform = `scaleX(${Math.min(1, peak * 1.8)})`;
+    if (peak > 0.04) heard();
   }, 80);
-  meterStop = () => { clearInterval(t); ctx.close(); meterStop = null; };
+  return () => { clearInterval(t); ctx.close(); };
 }
 async function startCamPreview() {
   stopStream(camStream); camStream = null; $('preview').srcObject = null;
@@ -296,9 +304,54 @@ async function startCamPreview() {
     await refreshDevices();
   } catch (e) { $('use-cam').checked = false; show('cam-row', false); show('preview', false); await problem(e, 'camera'); }
 }
-function stopPreview() { meterStop?.(); stopStream(micStream); stopStream(camStream); micStream = camStream = null; $('preview').srcObject = null; }
+function stopPreview() { meterStop?.(); meterStop = null; stopStream(micStream); stopStream(camStream); micStream = camStream = null; $('preview').srcObject = null; }
+
+// ---- device test during the class ------------------------------------------------
+// In the host's side panel, and in the Devices window of a student. Nothing of it is sent.
+const TEST = { videoinput: { button: 't-cam', word: 'Camera' }, audioinput: { button: 't-mic', word: 'Microphone' } };
+const tests = { videoinput: null, audioinput: null }; // running ones: what ends them
+function testSays(text) { $('t-text').textContent = text; show('t-text', !!text); }
+function stopTest(kind) {
+  tests[kind]?.(); tests[kind] = null;
+  $(TEST[kind].button).textContent = TEST[kind].word; $(TEST[kind].button).setAttribute('aria-pressed', false);
+  show(kind === 'videoinput' ? 't-video' : 't-meter', false);
+}
+function stopTests() { stopTest('videoinput'); stopTest('audioinput'); testSays(''); }
+async function startTest(kind) {
+  const what = KINDS[kind], { button, word } = TEST[kind];
+  stopTests(); testSays(`Opening the ${what}…`);
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(kind === 'videoinput' ? { video: { ...want(kind), width: 640, height: 360 } } : { audio: want(kind) });
+  } catch (e) {
+    failed(`test ${what}`, e);
+    testSays(e.name === 'NotAllowedError' && !/system/i.test(e.message) ? `The ${what} was blocked in this window. Test it on the first page, before the class, and choose Allow.`
+      : (await explain(e, what)).text.replace(/press "(Try|Ask) again"/, `press "${word}" again`));
+    return;
+  }
+  await refreshDevices();
+  const name = stream.getTracks()[0].label || what, timers = [setTimeout(() => stopTests(), 60000)];
+  let end = () => {};
+  if (kind === 'videoinput') {
+    $('t-video').srcObject = stream; show('t-video', true);
+    testSays(`Your camera works: ${name}. Only you see this picture.`);
+  } else {
+    let works = false;
+    show('t-meter', true); testSays('Speak now. The bar moves when your microphone works.');
+    end = meter(stream, $('t-level'), () => { if (!works) { works = true; testSays(`Your microphone works: ${name}. Nobody hears this test.`); } });
+    timers.push(setTimeout(() => { if (!works) testSays(`No sound comes from ${name}. Check its mute switch, or choose another microphone under "Devices".`); }, 7000));
+  }
+  tests[kind] = () => { timers.forEach(clearTimeout); end(); stopStream(stream); $('t-video').srcObject = null; };
+  $(button).textContent = `Stop ${what}`; $(button).setAttribute('aria-pressed', true);
+  $('tests').scrollIntoView({ block: 'end' });
+}
+for (const kind of Object.keys(TEST)) $(TEST[kind].button).addEventListener('click', act(() => (tests[kind] ? stopTests() : startTest(kind))));
+$('t-speaker').addEventListener('click', () => { stopTests(); ring(); testSays('You should hear two tones. If not, choose another speaker under "Devices".'); });
+$('dev-dialog').addEventListener('close', () => { if (!isHost) stopTests(); });
 
 async function useDevice(kind, id) {
+  if (tests[kind]) await startTest(kind);
+  if (room && isHost && kind === 'videoinput') return; // the host's camera is only tested, never sent
   if (room) {
     try { await room.switchActiveDevice(kind, id || 'default'); }
     catch (e) { if (kind === 'audiooutput') toast('That speaker could not be used. Choose another one.'); else await problem(e, KINDS[kind]); }
@@ -328,7 +381,8 @@ navigator.mediaDevices.addEventListener('devicechange', () => {
   }, 700);
 });
 $('use-cam').addEventListener('change', startCamPreview);
-$('test-speaker').addEventListener('click', () => chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput')));
+const ring = (notes) => chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput'), notes);
+$('test-speaker').addEventListener('click', () => ring());
 
 // ---- lobby ----------------------------------------------------------------
 function lobby(part) {
@@ -349,6 +403,7 @@ async function finish(text) {
   const r = room; room = null; people.clear(); known.clear();
   await r?.disconnect();
   if (document.fullscreenElement) document.exitFullscreen();
+  stopTests(); classAt = null; drawTimes(); unread = 0;
   $('dev-dialog').close(); $('cam-dialog').close(); $('audio').replaceChildren(); $('people').replaceChildren(); $('req-list').replaceChildren();
   $('screen').srcObject = null; document.title = 'ApnaDesk Live Class';
   $('over-text').textContent = text; lobby('over');
@@ -417,14 +472,15 @@ async function comeBack() {
 
 function poll() {
   clearInterval(timer);
-  let misses = 0;
+  let misses = 0, again = false;
   const tick = async () => {
-    if (busy) return;
-    busy = true;
+    if (busy) { again = true; return; }
+    busy = true; again = false;
     const at = changes;
     try {
       const s = await call('state', { chat: lastChat, ...(isHost ? { share: shareState() } : { sees: look.sees }) }); if (misses) { misses = 0; step('server', 'ok'); }
       if (!timer || at !== changes) return; // answer from before the last Allow or Reject
+      if (s.clock >= 0) setClock(s.clock);
       if (s.status === 'hosting') renderHost(s);
       else if (s.status === 'allowed') { drawChat(s); await obey(s); if (!room) { $('wait-text').textContent = 'You are in. Connecting sound and screen…'; const t = await call('token'); $('title').textContent = t.title; hostPid = t.hostPid; step('media', 'doing'); await enter(t); rejoining = false; } }
       else if (s.status === 'ended') await finish(s.reason);
@@ -441,6 +497,7 @@ function poll() {
       else if (e.media) { step('media', 'bad'); $('wait-text').textContent = `${e.message} Trying again in another way…`; }
       else if (++misses >= 3) { if (misses % 5 === 3) toast(`${e.message} Trying again…`, 12000); step('server', 'bad', room ? '' : e.message); }
     } finally { busy = false; }
+    if (again && timer) tick();
   };
   timer = setInterval(tick, 2000); pollNow = tick; tick();
 }
@@ -490,7 +547,8 @@ async function enter({ token, media }) {
   room = r; calm();
   for (const p of r.remoteParticipants.values()) for (const pub of p.trackPublications.values()) wantTrack(pub, p);
   show('lobby', false); show('room', true); show('share', isHost); show('mute-all', isHost); show('requests', false);
-  show('cam', !isHost); show('dev-cam', !isHost); show('hand', !isHost); show('record', isHost);
+  show('cam', !isHost); show('hand', !isHost); show('record', isHost); show('chat-toggle', !isHost);
+  if (isHost) { $('use-cam').checked = false; show('cam-row', false); show('preview', false); } else layChat();
   windows('hide-app'); // the other ApnaDesk windows
   $('leave').textContent = isHost ? 'End class' : 'Leave';
   render(); controls();
@@ -567,6 +625,7 @@ $('chat-form').addEventListener('submit', act(async () => {
 // The host decides about cameras; the server enforces it. A camera that the student
 // never turned on starts only after the student says yes.
 async function obey(s) {
+  if (s.share === 'off' && look.share !== 'off') look.offAt = performance.now();
   look.share = s.share; look.others = s.others;
   show('rec-note', s.recording);
   mine.hand = s.hand;
@@ -597,8 +656,45 @@ function drawChat(s) {
   while (box.children.length > 300) box.firstChild.remove();
   lastChat = fresh.at(-1).n;
   if (atEnd || fresh.some((m) => m.from === s.me)) box.scrollTop = box.scrollHeight;
-  if (fresh.some((m) => m.from !== s.me)) knock();
+  const others = fresh.filter((m) => m.from !== s.me), m = others.at(-1);
+  if (!m) return;
+  knock();
+  if (isHost || !room || !(chatHidden || document.hidden)) return;
+  if (chatHidden) { unread += others.length; layChat(); }
+  ring([880]);
+  toast(`${m.name}${m.host ? ' (host)' : ''}: ${m.text.length > 140 ? `${m.text.slice(0, 140)}…` : m.text}`, 8000);
 }
+// Student: the chat is a side panel, or hidden, and then the shared screen fills the window.
+let chatHidden = store.get('chat') === 'hidden', unread = 0;
+function layChat() {
+  if (isHost) return;
+  if (!chatHidden) unread = 0;
+  $('room').classList.toggle('wide', chatHidden);
+  $('chat-toggle').textContent = chatHidden ? (unread ? `Show chat (${unread} new)` : 'Show chat') : 'Hide chat';
+  $('chat-toggle').classList.toggle('news', unread > 0);
+  $('chat-toggle').setAttribute('aria-expanded', !chatHidden);
+}
+$('chat-toggle').addEventListener('click', () => {
+  chatHidden = !chatHidden; store.set('chat', chatHidden ? 'hidden' : '');
+  layChat();
+  if (!chatHidden) { $('messages').scrollTop = $('messages').scrollHeight; $('chat-text').focus(); }
+});
+
+// ---- times ------------------------------------------------------------------
+// The class time comes from the server, so everybody sees the same one.
+let classAt = null;
+function setClock(ms) {
+  const at = performance.now() - ms;
+  if (classAt === null || Math.abs(at - classAt) > 1500) classAt = at;
+  drawTimes();
+}
+const asTime = (ms) => { const t = Math.max(0, Math.floor(ms / 1000)), two = (n) => String(n).padStart(2, '0'); return `${Math.floor(t / 3600)}:${two(Math.floor(t / 60) % 60)}:${two(t % 60)}`; };
+function drawTimes() {
+  const t = performance.now();
+  $('class-time').textContent = classAt === null ? '' : `Class time ${asTime(t - classAt)}`;
+  $('rec-time').textContent = recorder ? `Recording ${asTime(t - recorder.begin)}` : ''; show('rec-time', !!recorder);
+}
+setInterval(drawTimes, 500);
 
 // ---- class recording (host) ---------------------------------------------------
 // Picture: the shared screen. Sound: only the host's microphone. Students are never
@@ -617,7 +713,7 @@ async function startRecording() {
   const picture = new MediaStreamTrackGenerator({ kind: 'video' }), out = picture.writable.getWriter();
   const sound = new AudioContext({ sampleRate: 48000 }), mix = sound.createMediaStreamDestination();
   const begin = performance.now();
-  let last = 0, still = null, source = null, reader = null, mic = null, micNode = null, queue = Promise.resolve(), ended = false;
+  let last = 0, still = null, source = null, unfollow = null, clean = null, queue = Promise.resolve(), ended = false;
   const put = (frame) => { // keeps the frame, to repeat it while nothing moves
     if (frame !== still) { still?.close(); still = frame; }
     last = performance.now();
@@ -631,34 +727,58 @@ async function startRecording() {
     g.font = `${H / 30}px "Segoe UI",sans-serif`; g.fillText('The screen is not shared right now', W / 2, H / 2 + H / 16);
     put(drawn());
   };
-  async function follow(track) { // frames arrive here also while the window is minimised
-    const copy = track.clone(), from = new MediaStreamTrackProcessor({ track: copy, maxBufferSize: 2 }).readable.getReader();
-    reader = from;
+  function follow(track) { // returns what ends it
+    const mine = cleaner(isMonitor(track));
+    clean = mine;
+    const end = watchScreen(track, { width: { max: W }, height: { max: H } }, async (value) => {
+      const f = await mine.pass(value);
+      if (f) await fitted(f);
+    });
+    return () => { end(); mine.close(); if (clean === mine) clean = null; };
+  }
+  async function fitted(f) {
+    if (ended) { f.close(); return; }
+    const { displayWidth: fw, displayHeight: fh } = f;
+    if (fw === W && fh === H) { put(f); return; } // untouched, the usual case
+    if (planar(f) && fw <= W && fh <= H) { // a shared window: in the middle, in its own size
+      const p = await bytesOf(f), all = blank(p, W, H); f.close();
+      paste(all, p, 0, 0, fw, fh, Math.round((W - fw) / 4) * 2, Math.round((H - fh) / 4) * 2);
+      if (!ended) put(fromBytes(all, 0));
+      return;
+    }
+    const k = Math.min(1, W / fw, H / fh), w = Math.round(fw * k), h = Math.round(fh * k);
+    g.fillStyle = '#000'; g.fillRect(0, 0, W, H); g.drawImage(f, Math.floor((W - w) / 2), Math.floor((H - h) / 2), w, h);
+    f.close(); put(drawn());
+  }
+  // The host's voice comes straight from the microphone of this PC, not from the class
+  // connection. So it goes on while the internet is away. "Mute mic" silences it here too.
+  const gate = sound.createGain(); gate.gain.value = 0; gate.connect(mix);
+  let voice = null, voiceNode = null, voiceOf = '', opening = false, retryAt = 0, micOn = !!room?.localParticipant.isMicrophoneEnabled;
+  async function listen(which) {
+    opening = true;
     try {
-      for (;;) {
-        const { done, value: f } = await from.read();
-        if (done) break;
-        if (reader !== from || performance.now() - last < 28) { f.close(); continue; }
-        if (f.displayWidth === W && f.displayHeight === H) { put(f); continue; } // untouched, the usual case
-        const k = Math.min(1, W / f.displayWidth, H / f.displayHeight), w = Math.round(f.displayWidth * k), h = Math.round(f.displayHeight * k);
-        g.fillStyle = '#000'; g.fillRect(0, 0, W, H); g.drawImage(f, Math.floor((W - w) / 2), Math.floor((H - h) / 2), w, h);
-        f.close(); put(drawn());
-      }
-    } catch (e) { console.warn(e); } finally { copy.stop(); }
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { ...want('audioinput'), echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (ended) { stopStream(s); return; }
+      voiceNode?.disconnect(); stopStream(voice);
+      voice = s; voiceOf = which; voiceNode = sound.createMediaStreamSource(s); voiceNode.connect(gate);
+    } catch (e) { retryAt = performance.now() + 5000; if (voiceOf !== 'failed') failed('recording microphone', e); voiceOf = 'failed'; } finally { opening = false; }
   }
   const check = () => {
     const lp = room?.localParticipant;
     const s = original?.getVideoTracks()[0];
     const screen = s?.readyState === 'live' ? s : null;
-    if (screen !== source) { source = screen; reader?.cancel().catch(() => {}); reader = null; if (screen) follow(screen); else card(); }
-    const m = lp?.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack || null; // another one after a device change
-    if (m !== mic) { micNode?.disconnect(); mic = m; micNode = m && sound.createMediaStreamSource(new MediaStream([m])); micNode?.connect(mix); }
+    if (screen !== source) { source = screen; unfollow?.(); unfollow = null; if (screen) unfollow = follow(screen); else card(); }
+    if (room?.state === 'connected' && lp.getTrackPublication(Track.Source.Microphone)) micOn = lp.isMicrophoneEnabled; // else as it was before the connection was lost
+    if (gate.gain.value !== +micOn) gate.gain.value = +micOn;
+    const which = `${pick('audioinput')} ${list.find((d) => d.kind === 'audioinput' && d.deviceId === pick('audioinput'))?.label || ''}`;
+    if (micOn && !opening && performance.now() > retryAt && (which !== voiceOf || voice?.getTracks()[0].readyState !== 'live')) listen(which);
+    clean?.late().then((f) => f && fitted(f)).catch((e) => console.warn(e));
     if (still && performance.now() - last > 900) put(still); // a still screen sends no frames
   };
   await app('rec-start');
   const rec = new MediaRecorder(new MediaStream([picture, mix.stream.getAudioTracks()[0]]),
     { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: Math.min(20e6, Math.max(8e6, W * H * 6)), audioBitsPerSecond: 128000, videoKeyFrameIntervalDuration: 5000 });
-  const clean = () => { ended = true; clearInterval(beat); reader?.cancel().catch(() => {}); reader = null; out.close().catch(() => {}); picture.stop(); still?.close(); still = null; sound.close(); };
+  const tidy = () => { ended = true; clearInterval(beat); stopStream(voice); unfollow?.(); unfollow = null; out.close().catch(() => {}); picture.stop(); still?.close(); still = null; sound.close(); };
   rec.ondataavailable = ({ data }) => {
     if (data.size) queue = queue.then(() => app('rec-data', data.slice())).catch((e) => { // a Blob without a type needs no extra question from the browser
       if (ended) return;
@@ -668,9 +788,9 @@ async function startRecording() {
   rec.onerror = (e) => { failed('recording', e.error || e); stopRecording(); };
   card(); check();
   const beat = setInterval(check, 300);
-  recorder = { async stop() {
+  recorder = { begin: performance.now(), async stop() {
     if (rec.state !== 'inactive') { const over = new Promise((f) => { rec.onstop = f; }); rec.stop(); await over; }
-    clean(); await queue;
+    tidy(); await queue;
     return app('rec-stop');
   } };
   rec.start(2000);
@@ -691,6 +811,7 @@ async function stopRecording() {
 // for everyone; the recording on this PC uses the original.
 let original = null; // MediaStream
 async function shareScreen() {
+  told = false;
   original = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 } }, audio: true, selfBrowserSurface: 'exclude' });
   const picture = original.getVideoTracks()[0];
   picture.contentHint = 'detail';
@@ -702,9 +823,174 @@ async function shareScreen() {
     windows('flash');
     stopShare().catch((e) => failed('share', e));
   });
-  await publishScreen();
+  // Out of the way before the first picture goes out, not after it.
+  if (isMonitor(picture) && CTL) { clearDesktop(true); for (let n = 0; n < 15 && !document.hidden; n++) await sleep(100); }
+  if (!original) return;
   pollNow(); // students hear about it at once
+  await publishScreen();
+  pollNow();
 }
+const isMonitor = (track) => track?.getSettings().displaySurface === 'monitor';
+
+// ---- the class window in the shared picture ------------------------------------------
+// Names, IDs, photos and cameras of the students are only for the host. When the host opens
+// this window while the whole screen is shared, students and the recording keep the picture
+// that was there before, in the place of this window.
+let shownAt = -1e9, hiddenAt = -1e9, inPicture = false, told = false, inFront = document.hasFocus();
+window.addEventListener('focus', () => { inFront = true; shownAt = performance.now(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) hiddenAt = performance.now(); else shownAt = performance.now(); });
+const MOVING = 450; // Windows fades a window in and out for about a quarter of a second
+const probe = new OffscreenCanvas(6, 1).getContext('2d', { willReadFrequently: true });
+// null: not in this picture. 'wait': it is just opening or closing. Else the place to cover.
+function classWindowIn(f) {
+  const t = performance.now();
+  if (t - hiddenAt < MOVING) return 'wait';
+  if (document.hidden) { inPicture = false; return null; }
+  if (t - shownAt < MOVING) return 'wait';
+  // The first monitor starts at 0. There, a value above 0 is only the taskbar.
+  const from = (at, all, free) => (Math.abs(at || 0) <= all - free ? 0 : at);
+  const k = f.displayWidth / screen.width, x = screenX - from(screen.availLeft, screen.width, screen.availWidth), y = screenY - from(screen.availTop, screen.height, screen.availHeight);
+  // The dark edge of this page, left and right. So a window that is behind another one, or on
+  // another monitor, is not covered.
+  [[10, 0.4], [10, 0.6], [10, 0.8], [outerWidth - 10, 0.4], [outerWidth - 10, 0.6], [outerWidth - 10, 0.8]]
+    .forEach(([px, part], n) => probe.drawImage(f, (x + px) * k, (y + outerHeight * part) * k, 1, 1, n, 0, 1, 1));
+  const c = probe.getImageData(0, 0, 6, 1).data;
+  let same = 0;
+  for (let n = 0; n < 24; n += 4) if (Math.abs(c[n] - 15) < 12 && Math.abs(c[n + 1] - 26) < 12 && Math.abs(c[n + 2] - 48) < 14) same++;
+  inPicture = same >= 4 || (!screen.isExtended && inFront);
+  if (!inPicture) return null;
+  const m = 14, even = (n, max) => Math.round(Math.min(max, Math.max(0, n * k)) / 2) * 2;
+  const left = even(x - m, f.displayWidth), top = even(y - m, f.displayHeight);
+  return { left, top, width: even(x + outerWidth + m, f.displayWidth) - left, height: even(y + outerHeight + m, f.displayHeight) - top };
+}
+// A picture of the screen as bytes, in the format that Windows gave (I420 or NV12). Going
+// through a canvas would change the colours a little.
+const PLANES = { I420: [[1, 1], [2, 2], [2, 2]], NV12: [[1, 1], [1, 2]] }; // bytes per line and lines, as parts of width and height
+const planar = (f) => f.format in PLANES && f.visibleRect.width % 2 === 0 && f.visibleRect.height % 2 === 0;
+async function bytesOf(f) {
+  const data = new Uint8Array(f.allocationSize()), { width: w, height: h } = f.visibleRect, { format, colorSpace } = f;
+  return { data, layout: await f.copyTo(data), w, h, format, colorSpace };
+}
+const fromBytes = (p, timestamp) => new VideoFrame(p.data, { format: p.format, codedWidth: p.w, codedHeight: p.h, layout: p.layout, colorSpace: p.colorSpace, timestamp });
+// Copies a part of `from` to another place in `to`. All numbers are even.
+function paste(to, from, x, y, w, h, toX = x, toY = y) {
+  PLANES[to.format].forEach(([a, b], n) => {
+    const A = from.layout[n], B = to.layout[n];
+    for (let line = 0; line < h / b; line++) {
+      const at = A.offset + (y / b + line) * A.stride + x / a;
+      to.data.set(from.data.subarray(at, at + w / a), B.offset + (toY / b + line) * B.stride + toX / a);
+    }
+  });
+}
+function blank(like, w, h) {
+  let size = 0;
+  const layout = PLANES[like.format].map(([a, b]) => { const one = { offset: size, stride: w / a }; size += (w / a) * (h / b); return one; });
+  const data = new Uint8Array(size).fill(128); data.fill(16, 0, w * h);
+  return { ...like, data, layout, w, h };
+}
+// Reads a shared screen picture by picture, one after the other, also while this window is
+// minimised. Returns what ends it. A video element holds only one picture at a time. Two
+// MediaStreamTrackProcessors held so many that the browser stopped capturing. One of them is
+// the second way here, if the element gives nothing although the screen does.
+function watchScreen(track, limit, take, pause = () => 20, second = true) {
+  const copy = track.clone(), v = el('video', { muted: true, autoplay: true, playsInline: true, srcObject: new MediaStream([copy]) });
+  copy.applyConstraints(limit).catch((e) => console.warn(e));
+  v.play().catch(() => {});
+  let count = -1, last = 0, busy = false, over = false, reader = null, seenAt = performance.now(), came = 0;
+  const offer = async (f) => {
+    busy = true; last = performance.now();
+    try { await take(f); } catch (e) { f.close(); console.warn(e); } finally { busy = false; } // the size can change just now
+  };
+  const t = setInterval(() => {
+    const n = v.getVideoPlaybackQuality().totalVideoFrames, now = performance.now();
+    if (n !== count && v.readyState >= 2) {
+      if (busy || now - last < pause()) return;
+      count = n; seenAt = now; came = copy.stats?.deliveredFrames || 0;
+      offer(new VideoFrame(v));
+    } else if (second && now - seenAt > 4000 && (copy.stats?.deliveredFrames || 0) - came > 40) { clearInterval(t); other(); }
+  }, 12);
+  async function other() {
+    report('capture', 'the video element stood still');
+    v.srcObject = null;
+    reader = new MediaStreamTrackProcessor({ track: copy, maxBufferSize: 1 }).readable.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (over || performance.now() - last < pause()) value.close(); else await offer(value);
+    }
+  }
+  return () => { over = true; clearInterval(t); reader?.cancel().catch(() => {}); copy.stop(); v.srcObject = null; };
+}
+// Takes every picture over and gives back the one to show, or null: keep the last one.
+// It keeps copies only: the browser has few pictures of the screen, and stops when they are held.
+function cleaner(monitor) {
+  let good = null, older = null, at = 0, held = null, c = null, over = false;
+  const canvas = (f) => { const g = new OffscreenCanvas(f.displayWidth, f.displayHeight).getContext('2d', { alpha: false }); g.drawImage(f, 0, 0); return g; };
+  const pass = async (f) => {
+    const where = monitor && isHost ? classWindowIn(f) : null, t = performance.now();
+    held?.close(); held = null;
+    if (!where) {
+      if (monitor && isHost && t - at > 300) { const copy = planar(f) ? await bytesOf(f) : canvas(f); older = good; good = copy; at = t; }
+      return f;
+    }
+    // The newest copy may already show the window opening. Use the one before.
+    if (good) { older ||= good; good = null; at = 0; }
+    if (over) { f.close(); return null; }
+    if (where === 'wait') { held = f; return null; }
+    if (!told && !screen.isExtended) { told = true; toast('Students and the recording do not show this window. While you share, it closes when you click somewhere else.', 9000); }
+    const { displayWidth: w, displayHeight: h, timestamp } = f, { left, top, width, height } = where, some = width > 0 && height > 0;
+    if (planar(f)) {
+      const p = await bytesOf(f); f.close();
+      if (some) paste(p, older?.w === p.w && older.h === p.h && older.format === p.format ? older : blank(p, p.w, p.h), left, top, width, height);
+      return fromBytes(p, timestamp);
+    }
+    c = canvas(f); f.close();
+    if (some && older?.canvas?.width === w && older.canvas.height === h) c.drawImage(older.canvas, left, top, width, height, left, top, width, height);
+    else if (some) { c.fillStyle = '#0b1324'; c.fillRect(left, top, width, height); }
+    return new VideoFrame(c.canvas, { timestamp });
+  };
+  return {
+    pass,
+    async late() { const f = held; if (!f || Math.max(shownAt, hiddenAt) + MOVING > performance.now()) return null; held = null; return pass(f); }, // a still screen sends no newer one
+    close() { over = true; held?.close(); held = good = older = null; },
+  };
+}
+// Behind another window it would be half covered and half not. So it goes back to the taskbar.
+window.addEventListener('blur', () => { inFront = false; const was = inPicture || performance.now() - shownAt < MOVING; setTimeout(() => {
+  if (original && isMonitor(original.getVideoTracks()[0]) && was && !document.hidden && !inFront) windows(HIDES_CLASS ? 'hide-class' : 'hide');
+}, 700); });
+// What students get: the plain copy of the screen while this window is minimised, and the
+// covered one while it is open. Only the sending side changes, so nothing stops.
+let shield = null;
+const FOR_STUDENTS = { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 15 } };
+function startShield(from) {
+  const track = new MediaStreamTrackGenerator({ kind: 'video' }), out = track.writable.getWriter(), clean = cleaner(true);
+  track.contentHint = 'detail';
+  let still = null, last = 0, over = false;
+  const send = () => {
+    last = performance.now();
+    const one = new VideoFrame(still, { timestamp: Math.round(last * 1000) });
+    out.write(one).catch(() => one.close());
+  };
+  const put = (f) => { if (over) { f.close(); return; } still?.close(); still = f; send(); };
+  // Minimised: a few pictures a second are enough, to know what was there before.
+  const end = watchScreen(from, FOR_STUDENTS, async (value) => { const f = await clean.pass(value); if (f) put(f); }, () => (document.hidden ? 250 : 60), false); // the recording comes first
+  const beat = setInterval(async () => { const f = await clean.late(); if (f) put(f); else if (still && performance.now() - last > 900) send(); }, 300);
+  return { from, track, close() { over = true; clearInterval(beat); end(); clean.close(); still?.close(); still = null; track.stop(); } };
+}
+function guardWindow() {
+  const from = isHost && original?.getVideoTracks()[0];
+  const on = from && from.readyState === 'live' && isMonitor(from) && !!window.MediaStreamTrackGenerator && !!window.MediaStreamTrackProcessor;
+  if (shield && shield.from !== (on ? from : null)) { shield.close(); shield = null; }
+  if (!on) return;
+  shield ||= startShield(from);
+  const sent = room?.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track, sender = sent?.sender;
+  if (!sender?.track || sent.isUpstreamPaused) return;
+  const open = !document.hidden || performance.now() - hiddenAt < MOVING + 300, wish = open ? shield.track : sent.mediaStreamTrack;
+  if (sender.track !== wish && wish.readyState === 'live') sender.replaceTrack(wish).catch((e) => failed('share', e));
+}
+setInterval(guardWindow, 250);
+document.addEventListener('visibilitychange', guardWindow);
 // When the capture is silent for 5 seconds (a minimised window, a locked screen, a Windows
 // question), LiveKit would tell everybody that the screen is muted, while this PC still says
 // "sharing". When the small copy ends, LiveKit would take the screen out of the class. We keep
@@ -723,9 +1009,11 @@ async function publishScreen() {
     await takeDown(lp);
     const [picture] = from.getVideoTracks(), [sound] = from.getAudioTracks();
     const copy = ownCopy(picture);
-    await copy.applyConstraints({ width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 15 } });
+    await copy.applyConstraints(FOR_STUDENTS);
     copy.contentHint = 'detail';
+    guardWindow();
     await lp.publishTrack(copy, { source: Track.Source.ScreenShare, simulcast: false, screenShareEncoding: { maxBitrate: 1200000, maxFramerate: 15 }, videoEncoding: { maxBitrate: 1200000, maxFramerate: 15 } });
+    guardWindow();
     if (sound?.readyState === 'live') await lp.publishTrack(ownCopy(sound), { source: Track.Source.ScreenShareAudio });
   } finally {
     publishing = false; calm();
@@ -789,7 +1077,7 @@ function drawShareNote() {
 
 // Student: knows from the server that the host shares, so a missing picture is a fault here
 // or on the way. First ask for the picture again, then connect again.
-const look = { share: 'off', others: false, sees: '', frames: -1, at: 0, tries: 0, next: 0 };
+const look = { share: 'off', offAt: -1e9, others: false, sees: '', frames: -1, at: 0, tries: 0, next: 0 };
 const screenOf = (p) => p?.getTrackPublication(Track.Source.ScreenShare);
 async function guardPicture() {
   const t = performance.now(), pub = screenOf(room.remoteParticipants.get(hostPid)), track = pub?.track;
@@ -829,7 +1117,7 @@ setInterval(guard, 2000);
 $('screen').addEventListener('playing', () => { if (!isHost) guard().then(() => pollNow()); });
 $('share').addEventListener('click', act(async () => {
   shareNote = '';
-  try { await (original ? stopShare() : shareScreen()); }
+  try { if (original) { await stopShare(); pollNow(); } else await shareScreen(); }
   catch (e) {
     await stopShare().catch(() => {});
     if (e.name !== 'NotAllowedError') { failed('share', e); toast('The screen could not be shared. Try again.'); }
@@ -837,7 +1125,8 @@ $('share').addEventListener('click', act(async () => {
   controls(); render();
 }));
 $('dev').addEventListener('click', () => $('dev-dialog').showModal());
-$('full').addEventListener('click', () => (document.fullscreenElement ? document.exitFullscreen() : $('room').requestFullscreen()));
+$('full').addEventListener('click', () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen())); // the whole page, so that notices show too
+document.addEventListener('fullscreenchange', () => { $('full').textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen'; });
 $('leave').addEventListener('click', act(async () => {
   if (isHost && !confirm('End the class for everyone?')) return;
   await call(isHost ? 'host/end' : 'student/leave');
@@ -850,11 +1139,11 @@ function renderHost(s) {
   people = new Map(s.members.map((m) => [m.pid, m]));
   const fresh = s.waiting.filter((w) => !known.has(w.pid));
   known = new Set(s.waiting.map((w) => w.pid));
-  const ring = () => { chime(pick('audiooutput') === 'default' ? '' : pick('audiooutput')); knock(); };
-  if (fresh.length) { ring(); toast(`${fresh[0].name} wants to join`); }
+  const call4 = () => { ring(); knock(); };
+  if (fresh.length) { call4(); toast(`${fresh[0].name} wants to join`); }
   const raised = s.members.filter((m) => m.hand), up = raised.find((m) => !hands.has(m.pid));
   hands = new Set(raised.map((m) => m.pid));
-  if (up) { ring(); toast(`${up.name} raised a hand`); }
+  if (up) { call4(); toast(`${up.name} raised a hand`); }
   drawChat(s);
   for (const m of [...s.waiting, ...s.members]) {
     if (!m.photo || photos.has(m.pid)) continue;
@@ -890,23 +1179,24 @@ function render() {
   $('stage-text').textContent = isHost
     ? `Your class is open. Tell students to enter your ID ${me} in ApnaDesk > Live Class > Join a class. Press "Share screen" when you are ready.`
     : !host ? 'Waiting for the host to connect.'
-    : look.share === 'off' ? 'The host is not sharing a screen right now.' : look.share === 'still' ? 'The host is sharing the screen, but their PC gives no picture right now. It comes by itself.' : 'The host is sharing the screen. Connecting the picture…';
+    : look.share === 'off' ? (performance.now() - look.offAt < 5000 ? 'Waiting for the host\'s screen…' : 'The host is not sharing a screen right now.') : look.share === 'still' ? 'The host is sharing the screen, but their PC gives no picture right now. It comes by itself.' : 'The host is sharing the screen. Connecting the picture…';
   if (isHost) drawShareNote(); else drawLook();
-  const students = remote.filter((p) => p.identity !== hostPid);
-  $('people-h').textContent = isHost ? `Students (${students.length})` : `In class (${remote.length + 1})`;
   $('room-info').textContent = isHost ? `Your ID ${me}` : host ? `Host: ${host.name}` : '';
+  if (!isHost) return; // who is in the class is for the host only
+  const students = remote.filter((p) => p.identity !== hostPid);
+  $('people-h').textContent = `Students (${students.length})`;
 
   const hand = (p) => people.get(p.identity)?.hand || Infinity; // first raised, first in the list
-  const rows = isHost ? students.sort((a, b) => hand(a) - hand(b) || 0) : [...remote, room.localParticipant];
+  const rows = students.sort((a, b) => hand(a) - hand(b) || 0);
   const box = $('people');
   for (const li of [...box.children]) if (!rows.some((p) => p.identity === li.dataset.pid)) li.remove();
   rows.forEach((p, at) => {
     const pid = p.identity, m = people.get(pid);
     let li = [...box.children].find((n) => n.dataset.pid === pid);
     if (!li) {
-      li = el('li', {}, el('div', { className: 'person' }, ...(isHost ? [el('span', { className: 'face' })] : []), el('span', { className: 'who' })));
+      li = el('li', {}, el('div', { className: 'person' }, el('span', { className: 'face' }), el('span', { className: 'who' })));
       li.dataset.pid = pid;
-      if (isHost) {
+      {
         const button = (name, text, fn) => { const b = el('button', { type: 'button', className: 'plain', textContent: text, onclick: act(async () => { await fn(); await pollNow(); }) }); b.dataset.do = name; return b; };
         li.append(el('div', { className: 'row' },
           button('hand', 'Lower hand', () => call('host/hand', { pid })),
@@ -916,13 +1206,12 @@ function render() {
       }
     }
     if (box.children[at] !== li) { box.insertBefore(li, box.children[at] || null); li.querySelector('video')?.play().catch(() => {}); }
-    const local = p === room.localParticipant;
     const cam = p.getTrackPublication(Track.Source.Camera);
-    const v = li.querySelector('video'), live = !!cam?.track && !cam.isMuted && (isHost || local);
+    const v = li.querySelector('video'), live = !!cam?.track && !cam.isMuted;
     if (live) { if (!v) li.firstChild.prepend(cam.track.attach()); } else v?.remove();
     li.classList.toggle('seen', live);
     li.classList.toggle('speaking', p.isSpeaking);
-    if (isHost) {
+    {
       const face = li.querySelector('.face'), pic = photos.get(pid) || '';
       if ((face.firstElementChild?.src || '') !== pic || !face.firstChild) face.replaceChildren(pic ? el('img', { className: 'face', src: pic, alt: '' }) : [...p.name][0] || '?');
       const b = (name) => li.querySelector(`[data-do=${name}]`);
@@ -930,8 +1219,7 @@ function render() {
       b('hand').hidden = !m?.hand; b('mute').hidden = !p.isMicrophoneEnabled;
       b('camera').textContent = p.isCameraEnabled ? 'Camera off' : m?.camera === false ? 'Camera on' : 'Ask for camera';
     }
-    const role = local ? ' (you)' : pid === hostPid ? ' (host)' : '';
-    const text = `${p.name}${role}`;
+    const text = p.name;
     const note = [m && `ID ${m.id}`, m?.hand && 'hand raised', p.isMicrophoneEnabled ? 'mic on' : 'muted', m?.camera === false ? 'camera off by you' : m?.declined && 'said no to camera',
       original && { yes: 'sees your screen', wait: 'screen is connecting', no: 'screen is connecting again', away: 'class window hidden' }[m?.sees]].filter(Boolean).join(' · ');
     const who = li.querySelector('.who');
@@ -982,7 +1270,10 @@ async function start() {
   const app = $('versions').textContent;
   if (APP_VERSION) $('versions').textContent = `ApnaDesk v${APP_VERSION} · ${app}`;
   $('room-version').textContent = APP_VERSION ? `v${APP_VERSION}` : app;
-  show('host-form', isHost); show('join-form', !isHost); show('student-look', !isHost); drawPhoto();
+  show('host-form', isHost); show('join-form', !isHost); show('photo-row', !isHost); drawPhoto();
+  if (isHost) { $('use-cam-text').textContent = 'Test my camera'; $('cam-hint').textContent = 'Only you see this picture. The class gets your screen and voice, not your camera.'; }
+  document.body.classList.toggle('student', !isHost);
+  if (!isHost) $('dev-dialog').querySelector('form').insertBefore($('tests'), $('dev-done'));
   document.querySelectorAll('input[name=name]').forEach((i) => { i.value = params.get('name') || store.get('name'); });
   $('join-form').elements.host.value = params.get('host') || store.get('host');
   $('host-form').elements.title.value = params.get('title') || '';
@@ -993,7 +1284,7 @@ async function start() {
     catch (e) { formProblem(e.message); }
   } else if (now.status === 'waiting') { $('wait-text').textContent = `${now.hostName} has been asked to let you in. Keep this window open.`; lobby('waiting'); poll(); }
   await startMicPreview();
-  if (params.get('want') === 'camera' && !isHost) { $('use-cam').checked = true; await startCamPreview(); }
+  if (params.get('want') === 'camera') { $('use-cam').checked = true; await startCamPreview(); }
   await refreshDevices();
 }
 if (!moving) start();
