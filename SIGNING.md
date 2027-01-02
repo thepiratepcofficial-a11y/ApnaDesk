@@ -29,7 +29,7 @@ Two free ways to get an ApnaDesk that Smart App Control accepts. They do not exc
 6. Test from the Store on a PC with Smart App Control on. Then make a public submission.
 7. Set the variable `STORE_URL` to the public page (`https://apps.microsoft.com/detail/...`). From then on, `ApnaDesk-Setup.exe` names that page when Windows blocks it.
 
-For the Store, version 0.3.0 becomes 1.3.0.0, because the Store does not accept a version that starts with 0.
+For the Store, version 0.3.1 becomes 1.3.1.0, because the Store does not accept a version that starts with 0.
 
 **Limits of the Store edition.** It has no Windows service: the technician cannot see or click Windows permission (UAC) prompts or the lock screen, and ApnaDesk does not start with Windows. The client clicks those prompts. Saved access is not available either: without the service there is no safe place for the list. The app says so. Do not install both editions on one PC.
 
